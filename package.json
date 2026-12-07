@@ -1,0 +1,17 @@
+{
+  "name": "active2-video-remote",
+  "version": "1.0.0",
+  "description": "Remote control TikTok / Reels / YouTube Shorts for Amazfit Active 2",
+  "main": "app.js",
+  "scripts": {
+    "build": "zeus build",
+    "preview": "zeus preview"
+  },
+  "license": "ISC",
+  "devDependencies": {
+    "@zeppos/device-types": "^3.0.0"
+  },
+  "dependencies": {
+    "@zeppos/zml": "^0.0.43"
+  }
+}
