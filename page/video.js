@@ -14,12 +14,15 @@ const LABELS = {
 }
 
 const TAP_DELAY_MS = 175
-const HOLD_DELAY_MS = 320
+const HOLD_DELAY_MS = 420
+const MOVE_JITTER_PX = 24
+const TAP_JITTER_PX = 28
 const SWIPE_DEBOUNCE_MS = 280
 
 Page(
   BasePage({
     state: {
+      downActive: false,
       downX: 0,
       downY: 0,
       moved: false,
@@ -33,14 +36,17 @@ Page(
     onInit() {
       this.gestureCallback = (ev) => {
         if (ev === GESTURE_UP) {
+          this.cancelPendingTouch()
           this.triggerSwipe('next')
           return true
         }
         if (ev === GESTURE_DOWN) {
+          this.cancelPendingTouch()
           this.triggerSwipe('prev')
           return true
         }
         if (ev === GESTURE_LEFT) {
+          this.cancelPendingTouch()
           this.triggerSwipe('back')
           return true
         }
@@ -61,14 +67,17 @@ Page(
 
       const bindTouch = (widget) => {
         widget.addEventListener(hmUI.event.CLICK_DOWN, (info) => {
-          this.state.downX = info.x
-          this.state.downY = info.y
+          const x = info ? info.x : 0
+          const y = info ? info.y : 0
+          this.state.downActive = true
+          this.state.downX = x
+          this.state.downY = y
           this.state.moved = false
           this.clearHoldTimer()
-          if (!isVolZone(info.x, info.y)) {
+          if (!isVolZone(x, y)) {
             this.state.holdTimer = setTimeout(() => {
               this.state.holdTimer = null
-              if (!this.state.moved) {
+              if (this.state.downActive && !this.state.moved) {
                 this.clearTapTimer()
                 this.state.holding2x = true
                 this.setStatus('Tua x2 >>', 0xfacc15, false)
@@ -79,9 +88,10 @@ Page(
         })
 
         widget.addEventListener(hmUI.event.MOVE, (info) => {
+          if (!this.state.downActive || !info) return
           if (
-            Math.abs(info.x - this.state.downX) > 16 ||
-            Math.abs(info.y - this.state.downY) > 16
+            Math.abs(info.x - this.state.downX) >= MOVE_JITTER_PX ||
+            Math.abs(info.y - this.state.downY) >= MOVE_JITTER_PX
           ) {
             this.state.moved = true
             if (!this.state.holding2x) {
@@ -91,7 +101,12 @@ Page(
         })
 
         widget.addEventListener(hmUI.event.CLICK_UP, (info) => {
+          const x = info ? info.x : this.state.downX
+          const y = info ? info.y : this.state.downY
+          const hadDown = this.state.downActive
+          this.state.downActive = false
           this.clearHoldTimer()
+
           if (this.state.holding2x) {
             this.state.holding2x = false
             this.setStatus('Tốc độ 1x', 0x94a3b8, true)
@@ -99,12 +114,23 @@ Page(
             return
           }
 
+          if (Date.now() - this.state.lastSwipeTs < SWIPE_DEBOUNCE_MS) {
+            return
+          }
+
+          if (!hadDown) {
+            if (!isVolZone(x, y)) {
+              this.handleTap()
+            }
+            return
+          }
+
           if (isVolZone(this.state.downX, this.state.downY)) {
             return
           }
 
-          const dx = info.x - this.state.downX
-          const dy = info.y - this.state.downY
+          const dx = x - this.state.downX
+          const dy = y - this.state.downY
           const absX = Math.abs(dx)
           const absY = Math.abs(dy)
 
@@ -122,7 +148,7 @@ Page(
             return
           }
 
-          if (!this.state.moved || (absX < 25 && absY < 25)) {
+          if (!this.state.moved || (absX < TAP_JITTER_PX && absY < TAP_JITTER_PX) || (absX < 45 && absY < 40)) {
             this.handleTap()
           }
         })
@@ -228,6 +254,12 @@ Page(
         clearTimeout(this.state.holdTimer)
         this.state.holdTimer = null
       }
+    },
+
+    cancelPendingTouch() {
+      this.state.downActive = false
+      this.clearHoldTimer()
+      this.clearTapTimer()
     },
 
     handleTap() {

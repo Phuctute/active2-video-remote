@@ -62,6 +62,8 @@ class RemoteAccessibilityService : AccessibilityService() {
     private var holding2x = false
     @Volatile
     private var lastPermPromptTs = 0L
+    @Volatile
+    private var lastCamMode: String = "photo"
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -159,8 +161,7 @@ class RemoteAccessibilityService : AccessibilityService() {
             if (path == "/cam_open_media") {
                 lastAction = "cam_open_media"
                 val id = query["id"]?.toLongOrNull()
-                val type = query["type"] ?: "photo"
-                openMediaOnPhone(id, type)
+                openMediaOnPhone(id)
                 val body = """{"ok":true,"action":"cam_open_media"}"""
                 writeBytesResponse(socket, "200 OK", "application/json", body.toByteArray())
                 return
@@ -356,7 +357,7 @@ class RemoteAccessibilityService : AccessibilityService() {
         if (entry.mediaType == "video") {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 try {
-                    bmp = contentResolver.loadThumbnail(uri, Size(280, 280), null)
+                    bmp = contentResolver.loadThumbnail(uri, Size(180, 180), null)
                 } catch (_: Exception) {}
             }
             if (bmp == null && entry.path.isNotEmpty()) {
@@ -369,7 +370,7 @@ class RemoteAccessibilityService : AccessibilityService() {
             if (bounds.outWidth > 0 && bounds.outHeight > 0) {
                 var sample = 1
                 val maxDim = max(bounds.outWidth, bounds.outHeight)
-                while (maxDim / sample > 560) {
+                while (maxDim / sample > 360) {
                     sample *= 2
                 }
                 val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sample }
@@ -400,8 +401,8 @@ class RemoteAccessibilityService : AccessibilityService() {
         }
 
         val src = bmp ?: return null
-        val targetSize = 280
-        val outBmp = Bitmap.createBitmap(targetSize, targetSize, Bitmap.Config.ARGB_8888)
+        val targetSize = 180
+        val outBmp = Bitmap.createBitmap(targetSize, targetSize, Bitmap.Config.RGB_565)
         val canvas = Canvas(outBmp)
         canvas.drawColor(Color.BLACK)
 
@@ -417,12 +418,12 @@ class RemoteAccessibilityService : AccessibilityService() {
             val badgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(210, 225, 29, 72) }
             val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = Color.WHITE
-                textSize = 20f
+                textSize = 14f
                 isFakeBoldText = true
                 textAlign = Paint.Align.CENTER
             }
-            canvas.drawRoundRect(RectF(176f, 12f, 268f, 44f), 14f, 14f, badgePaint)
-            canvas.drawText("VIDEO", 222f, 35f, textPaint)
+            canvas.drawRoundRect(RectF(108f, 8f, 172f, 30f), 10f, 10f, badgePaint)
+            canvas.drawText("VIDEO", 140f, 24f, textPaint)
         }
 
         val baos = ByteArrayOutputStream()
@@ -431,7 +432,7 @@ class RemoteAccessibilityService : AccessibilityService() {
         return baos.toByteArray()
     }
 
-    private fun openMediaOnPhone(id: Long?, type: String) {
+    private fun openMediaOnPhone(id: Long?) {
         mainHandler.post {
             val entry = if (id != null) queryMediaAtOffset(0, id) else queryMediaAtOffset(0)
             if (entry != null) {
@@ -641,7 +642,12 @@ class RemoteAccessibilityService : AccessibilityService() {
 
     private fun performPause() {
         mainHandler.post {
-            val pkg = currentPkg.lowercase()
+            if (holding2x) {
+                holding2x = false
+            }
+            val root = rootInActiveWindow
+            val activePkg = root?.packageName?.toString()?.takeIf { it != "com.android.systemui" } ?: currentPkg
+            val pkg = activePkg.lowercase()
             val musicApps = listOf("spotify", "zing", "nhaccuatui", "soundcloud", "music")
             if (musicApps.any { pkg.contains(it) }) {
                 val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
@@ -651,9 +657,9 @@ class RemoteAccessibilityService : AccessibilityService() {
             }
 
             if (pkg.contains("youtube")) {
-                val root = rootInActiveWindow
                 val isShorts = root != null && findNode(root) {
-                    (it.viewIdResourceName ?: "").contains("reel", ignoreCase = true)
+                    val id = (it.viewIdResourceName ?: "").lowercase()
+                    id.contains("reel") || id.contains("shorts")
                 } != null
                 if (!isShorts) {
                     val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
@@ -664,7 +670,7 @@ class RemoteAccessibilityService : AccessibilityService() {
             }
 
             val dm = resources.displayMetrics
-            tapAt(dm.widthPixels * 0.5f, dm.heightPixels * 0.45f, 30)
+            tapAt(dm.widthPixels * 0.5f, dm.heightPixels * 0.45f, 75)
         }
     }
 
@@ -681,6 +687,7 @@ class RemoteAccessibilityService : AccessibilityService() {
 
     private fun openCamera(videoMode: Boolean = false, forceIntent: Boolean = false) {
         mainHandler.post {
+            lastCamMode = if (videoMode) "video" else "photo"
             val action = if (videoMode) {
                 MediaStore.INTENT_ACTION_VIDEO_CAMERA
             } else {
@@ -778,64 +785,138 @@ class RemoteAccessibilityService : AccessibilityService() {
         }
     }
 
+    private fun findCameraModeNode(root: AccessibilityNodeInfo, video: Boolean): AccessibilityNodeInfo? {
+        val dm = resources.displayMetrics
+        val candidates = collectUsableNodes(root).filter { node ->
+            val r = Rect()
+            node.getBoundsInScreen(r)
+            val inBottomCorner = r.centerY() > dm.heightPixels * 0.80f &&
+                (r.centerX() < dm.widthPixels * 0.28f || r.centerX() > dm.widthPixels * 0.72f)
+            !inBottomCorner
+        }
+
+        val exactTargets = if (video) {
+            listOf("video", "quay video", "quay phim")
+        } else {
+            listOf("ảnh", "chụp ảnh", "photo")
+        }
+        val banned = listOf(
+            "thumb", "gallery", "review", "album", "thư viện", "thu nhỏ",
+            "xem", "xóa", "xoá", "delete", "share", "chia sẻ",
+            "shutter", "flip", "switch", "chuyển đổi",
+            "4k", "1080", "720", "fps", "hdr", "dừng", "tạm dừng", "pause", "stop",
+            "cài đặt", "setting", "live", "macro"
+        )
+
+        return candidates.firstOrNull { node ->
+            val id = (node.viewIdResourceName ?: "").lowercase()
+            val txt = (node.text?.toString() ?: "").trim().lowercase()
+            val desc = (node.contentDescription?.toString() ?: "").trim().lowercase()
+            if (banned.any { id.contains(it) || txt.contains(it) || desc.contains(it) }) return@firstOrNull false
+            exactTargets.any { txt == it || desc == it }
+        } ?: candidates.firstOrNull { node ->
+            val id = (node.viewIdResourceName ?: "").lowercase()
+            val txt = (node.text?.toString() ?: "").trim().lowercase()
+            val desc = (node.contentDescription?.toString() ?: "").trim().lowercase()
+            val combined = "$id $txt $desc"
+            if (banned.any { combined.contains(it) }) return@firstOrNull false
+            if (video) {
+                txt.contains("quay video") || desc.contains("quay video") || txt.contains("video") || desc.contains("chế độ video")
+            } else {
+                txt.contains("chụp ảnh") || desc.contains("chụp ảnh") || desc.contains("chế độ ảnh") || txt == "ảnh" || txt == "photo" || desc == "ảnh" || desc == "photo"
+            }
+        }
+    }
+
+    private fun isCameraInVideoMode(root: AccessibilityNodeInfo?): Boolean {
+        if (root == null) return false
+        val nodes = collectUsableNodes(root)
+        return nodes.any { node ->
+            val id = (node.viewIdResourceName ?: "").lowercase()
+            val txt = (node.text?.toString() ?: "").trim().lowercase()
+            val desc = (node.contentDescription?.toString() ?: "").trim().lowercase()
+            val isVideoShutter = (id.contains("shutter") || id.contains("record") || id.contains("video_btn")) &&
+                (desc.contains("quay") || desc.contains("record") || desc.contains("video") || desc.contains("dừng") || desc.contains("stop"))
+            val isVideoSelected = node.isSelected && (txt == "video" || txt == "quay video" || desc == "video" || desc == "quay video")
+            val isVideoBadge = txt.contains("fps") || desc.contains("quay video") || desc.contains("bắt đầu quay") || desc.contains("dừng quay") || desc.contains("start recording") || desc.contains("stop recording")
+            isVideoShutter || isVideoSelected || isVideoBadge
+        }
+    }
+
+    private fun isCameraInPhotoMode(root: AccessibilityNodeInfo?): Boolean {
+        if (root == null) return false
+        val nodes = collectUsableNodes(root)
+        return nodes.any { node ->
+            val id = (node.viewIdResourceName ?: "").lowercase()
+            val txt = (node.text?.toString() ?: "").trim().lowercase()
+            val desc = (node.contentDescription?.toString() ?: "").trim().lowercase()
+            val isPhotoShutter = id.contains("shutter") &&
+                (desc.contains("chụp") || desc.contains("take photo") || desc.contains("capture")) &&
+                !desc.contains("quay") && !desc.contains("record")
+            val isPhotoSelected = node.isSelected && (txt == "ảnh" || txt == "photo" || txt == "chụp ảnh" || desc == "ảnh" || desc == "photo")
+            isPhotoShutter || isPhotoSelected
+        }
+    }
+
+    private fun performCameraModeSwipeVideoToPhoto() {
+        val dm = resources.displayMetrics
+        val y = dm.heightPixels * 0.50f
+        val xStart = dm.widthPixels * 0.75f
+        val xEnd = dm.widthPixels * 0.25f
+        val path = Path().apply {
+            moveTo(xStart, y)
+            lineTo(xEnd, y)
+        }
+        val gesture = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0, 220))
+            .build()
+        dispatchGesture(gesture, null, null)
+    }
+
     private fun switchCameraMode(video: Boolean) {
         mainHandler.post {
             val root = rootInActiveWindow
-            if (root != null && currentPkg.contains("camera", ignoreCase = true)) {
+            val activePkg = (root?.packageName?.toString()?.takeIf { it != "com.android.systemui" } ?: currentPkg)
+            val inCamera = activePkg.contains("camera", ignoreCase = true)
+            val wasInVideoMode = isCameraInVideoMode(root) || lastCamMode == "video"
+
+            if (root != null && inCamera) {
                 if (findDeleteButton(root) != null) {
                     openCamera(videoMode = video, forceIntent = true)
                     return@post
                 }
 
-                val dm = resources.displayMetrics
-                val modeBandNodes = collectUsableNodes(root).filter { node ->
-                    val r = Rect()
-                    node.getBoundsInScreen(r)
-                    val inCornerDeck = r.centerY() > dm.heightPixels * 0.78f &&
-                        (r.centerX() < dm.widthPixels * 0.28f || r.centerX() > dm.widthPixels * 0.72f)
-                    !inCornerDeck &&
-                        r.centerY() >= dm.heightPixels * 0.50f &&
-                        r.centerY() <= dm.heightPixels * 0.82f &&
-                        r.height() < 180
-                }
-
-                val exactTargets = if (video) {
-                    listOf("video", "quay video", "quay phim")
-                } else {
-                    listOf("ảnh", "chụp ảnh", "photo")
-                }
-                val banned = listOf(
-                    "thumb", "gallery", "review", "album", "thư viện", "thu nhỏ",
-                    "xem", "xóa", "xoá", "delete", "share", "chia sẻ",
-                    "shutter", "flip", "switch", "chuyển đổi",
-                    "4k", "1080", "720", "fps", "hdr", "dừng", "tạm dừng", "pause", "stop",
-                    "cài đặt", "setting", "live", "macro"
-                )
-
-                val matched = modeBandNodes.firstOrNull { node ->
-                    val id = (node.viewIdResourceName ?: "").lowercase()
-                    val txt = (node.text?.toString() ?: "").trim().lowercase()
-                    val desc = (node.contentDescription?.toString() ?: "").trim().lowercase()
-                    if (banned.any { id.contains(it) || txt.contains(it) || desc.contains(it) }) return@firstOrNull false
-                    exactTargets.any { txt == it || desc == it }
-                } ?: modeBandNodes.firstOrNull { node ->
-                    val id = (node.viewIdResourceName ?: "").lowercase()
-                    val txt = (node.text?.toString() ?: "").trim().lowercase()
-                    val desc = (node.contentDescription?.toString() ?: "").trim().lowercase()
-                    val combined = "$id $txt $desc"
-                    if (banned.any { combined.contains(it) }) return@firstOrNull false
-                    if (video) {
-                        txt.contains("quay video") || desc.contains("quay video") || txt.contains("video") || desc.contains("chế độ video")
-                    } else {
-                        txt.contains("chụp ảnh") || desc.contains("chụp ảnh") || desc.contains("chế độ ảnh") || txt == "ảnh" || txt == "photo"
-                    }
-                }
-
+                val matched = findCameraModeNode(root, video)
                 if (matched != null && clickNodeOrTap(matched)) {
+                    lastCamMode = if (video) "video" else "photo"
                     return@post
                 }
             }
+
             openCamera(videoMode = video, forceIntent = true)
+
+            if (!video) {
+                mainHandler.postDelayed({
+                    val freshRoot = rootInActiveWindow
+                    val freshPkg = (freshRoot?.packageName?.toString()?.takeIf { it != "com.android.systemui" } ?: currentPkg)
+                    if (!freshPkg.contains("oplus.camera", ignoreCase = true)) return@postDelayed
+
+                    if (freshRoot != null) {
+                        val photoNode = findCameraModeNode(freshRoot, video = false)
+                        if (photoNode != null && clickNodeOrTap(photoNode)) {
+                            lastCamMode = "photo"
+                            return@postDelayed
+                        }
+                    }
+
+                    val stillVideo = isCameraInVideoMode(freshRoot)
+                    val inPhoto = isCameraInPhotoMode(freshRoot)
+                    if (stillVideo || (wasInVideoMode && !inPhoto)) {
+                        performCameraModeSwipeVideoToPhoto()
+                    }
+                    lastCamMode = "photo"
+                }, 350)
+            }
         }
     }
 
@@ -943,8 +1024,8 @@ class RemoteAccessibilityService : AccessibilityService() {
             val dm = resources.displayMetrics
             val cx = dm.widthPixels * 0.5f
             val cy = dm.heightPixels * 0.42f
-            val near = dm.widthPixels * 0.08f
-            val far = dm.widthPixels * 0.25f
+            val near = dm.widthPixels * 0.12f
+            val far = dm.widthPixels * 0.20f
 
             val dStart = if (zoomIn) near else far
             val dEnd = if (zoomIn) far else near
@@ -958,8 +1039,8 @@ class RemoteAccessibilityService : AccessibilityService() {
                 lineTo(cx + dEnd, cy)
             }
             val gesture = GestureDescription.Builder()
-                .addStroke(GestureDescription.StrokeDescription(p1, 0, 190))
-                .addStroke(GestureDescription.StrokeDescription(p2, 0, 190))
+                .addStroke(GestureDescription.StrokeDescription(p1, 0, 180))
+                .addStroke(GestureDescription.StrokeDescription(p2, 0, 180))
                 .build()
             dispatchGesture(gesture, null, null)
         }

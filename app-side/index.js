@@ -4,7 +4,10 @@ const DEFAULT_BASE_URL = 'http://127.0.0.1:8080'
 
 AppSideService(
   BaseSideService({
-    onInit() {},
+    onInit() {
+      this.latestReqId = 0
+      this._reqToken = 0
+    },
 
     getBaseUrl() {
       const saved = this.settings.getItem('webhook_base_url')
@@ -53,37 +56,45 @@ AppSideService(
       })
     },
 
-    async fetchPhotoAndSend(offset = 0) {
+    async fetchPhotoAndSend(offset = 0, reqId = Date.now()) {
       const base = this.getBaseUrl()
+      this.latestReqId = reqId
+      const token = ++this._reqToken
       try {
         const metaResp = await this.fetch({
           url: `${base}/cam_latest_meta?offset=${offset}`,
           method: 'GET',
           timeout: 3000
         })
+        if (token !== this._reqToken) return { ok: false, stale: true }
         const meta = this.parseBody(metaResp && metaResp.body)
         if (!metaResp || metaResp.status >= 400 || meta.ok === false) {
           return { ok: false, error: meta.error || 'Chưa có ảnh/video' }
         }
 
-        const rawPath = 'data://latest_photo.png'
+        const rawPath = `data://raw_${reqId}_${token}.png`
         const dl = await this.downloadToFile(
           `${base}/cam_latest_photo?offset=${meta.offset || 0}&t=${Date.now()}`,
           rawPath
         )
+        if (token !== this._reqToken) return { ok: false, stale: true }
         const srcPath = (dl && dl.filePath) || rawPath
+        const targetPath = `data://v_${reqId}.png`
         const conv = await this.convert({
           filePath: srcPath,
-          targetFilePath: 'data://latest_photo_watch.png'
+          targetFilePath: targetPath
         })
-        const sendPath = (conv && conv.targetFilePath) || 'data://latest_photo_watch.png'
+        if (token !== this._reqToken) return { ok: false, stale: true }
+        const sendPath = (conv && conv.targetFilePath) || targetPath
         this.sendFile(sendPath, {
-          type: meta.mediaType || 'photo',
-          offset: meta.offset || 0,
-          mediaId: meta.id || ''
+          reqId: String(reqId),
+          type: String(meta.mediaType || 'photo'),
+          offset: String(meta.offset || 0),
+          mediaId: String(meta.id || '')
         })
         return {
           ok: true,
+          reqId,
           id: meta.id || '',
           mediaType: meta.mediaType || 'photo',
           count: meta.count || 0,
@@ -109,7 +120,8 @@ AppSideService(
     async onRequest(req, res) {
       if (req.method === 'FETCH_PHOTO') {
         const offset = (req.params && Number(req.params.offset)) || 0
-        const result = await this.fetchPhotoAndSend(offset)
+        const reqId = (req.params && Number(req.params.reqId)) || Date.now()
+        const result = await this.fetchPhotoAndSend(offset, reqId)
         res(null, result)
         return
       }

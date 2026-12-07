@@ -4,8 +4,9 @@ import { push } from '@zos/router'
 import { sendBridgeCmd } from '../utils/bridge'
 
 const TIMER_STEPS = [0, 3, 5, 10]
-const ZOOM_STEP_PX = 26
-const ZOOM_THROTTLE_MS = 170
+const ZOOM_STEP_PX = 54
+const ZOOM_THROTTLE_MS = 380
+const ZOOM_DRAG_DEADZONE_PX = 20
 
 Page(
   BasePage({
@@ -13,6 +14,7 @@ Page(
       mode: 'photo',
       recording: false,
       timerIdx: 0,
+      lastTimerTapTs: 0,
       countdownTimer: null,
       clearTimer: null,
       zoomStartY: 0,
@@ -54,7 +56,7 @@ Page(
         this.state.zoomDragged = false
       })
       zoomSlider.addEventListener(hmUI.event.MOVE, (info) => {
-        if (Math.abs(info.y - this.state.zoomStartY) > 12) {
+        if (Math.abs(info.y - this.state.zoomStartY) > ZOOM_DRAG_DEADZONE_PX) {
           this.state.zoomDragged = true
         }
         const dy = info.y - this.state.zoomLastY
@@ -69,6 +71,7 @@ Page(
       })
       zoomSlider.addEventListener(hmUI.event.CLICK_UP, (info) => {
         if (!this.state.zoomDragged) {
+          this.state.lastZoomTs = Date.now()
           this.runCmd(info.y < 233 ? 'cam_zoom_in' : 'cam_zoom_out', info.y < 233 ? 'Zoom +' : 'Zoom −')
         }
       })
@@ -211,9 +214,19 @@ Page(
     },
 
     toggleTimer() {
+      const now = Date.now()
+      if (now - this.state.lastTimerTapTs < 150) return
+      this.state.lastTimerTapTs = now
+
+      this.clearCountdown()
       this.state.timerIdx = (this.state.timerIdx + 1) % TIMER_STEPS.length
       const sec = TIMER_STEPS[this.state.timerIdx]
       this.timerBtn.rect.setProperty(hmUI.prop.MORE, {
+        x: 155,
+        y: 296,
+        w: 156,
+        h: 48,
+        radius: 24,
         color: sec === 0 ? 0x161922 : 0x1e293b
       })
       this.timerBtn.label.setProperty(hmUI.prop.MORE, {
@@ -225,7 +238,7 @@ Page(
 
     clearCountdown() {
       if (this.state.countdownTimer) {
-        clearInterval(this.state.countdownTimer)
+        clearTimeout(this.state.countdownTimer)
         this.state.countdownTimer = null
       }
     },
@@ -241,15 +254,17 @@ Page(
       if (sec > 0 && !this.state.recording) {
         let left = sec
         this.setStatus(`Chụp sau ${left}s...`, 0xfacc15, false)
-        this.state.countdownTimer = setInterval(() => {
+        const tick = () => {
           left -= 1
           if (left > 0) {
             this.setStatus(`Chụp sau ${left}s...`, 0xfacc15, false)
+            this.state.countdownTimer = setTimeout(tick, 1000)
           } else {
-            this.clearCountdown()
+            this.state.countdownTimer = null
             this.fireShutter()
           }
-        }, 1000)
+        }
+        this.state.countdownTimer = setTimeout(tick, 1000)
       } else {
         this.fireShutter()
       }

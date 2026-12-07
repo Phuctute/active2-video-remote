@@ -1,5 +1,15 @@
 import * as hmUI from '@zos/ui'
+import { rmSync } from '@zos/fs'
 import { BasePage } from '@zeppos/zml/base-page'
+
+const TRACK_X = 73
+const TRACK_Y = 204
+const TRACK_W = 320
+const TRACK_H = 60
+const THUMB_SIZE = 52
+const THUMB_MIN_X = TRACK_X + 4
+const THUMB_MAX_X = TRACK_X + TRACK_W - THUMB_SIZE - 4
+const SLIDE_SPAN = THUMB_MAX_X - THUMB_MIN_X
 
 Page(
   BasePage({
@@ -9,8 +19,14 @@ Page(
       mediaId: '',
       mediaType: 'photo',
       loading: false,
+      deleting: false,
+      confirmOpen: false,
       activeReqId: 0,
-      downX: 0
+      lastFilePath: '',
+      downX: 0,
+      sliding: false,
+      slideStartX: 0,
+      sliderThumbX: THUMB_MIN_X
     },
 
     build() {
@@ -22,64 +38,80 @@ Page(
         color: 0x000000
       })
 
+      // Top crescent (y: 6..66): counter text
       this.headerText = hmUI.createWidget(hmUI.widget.TEXT, {
         x: 113,
-        y: 22,
+        y: 24,
         w: 240,
-        h: 32,
+        h: 34,
         text: 'Đang tải...',
         color: 0x94a3b8,
-        text_size: 18,
-        align_h: hmUI.align.CENTER_H
+        text_size: 20,
+        align_h: hmUI.align.CENTER_H,
+        align_v: hmUI.align.CENTER_V
       })
 
-      // Circular bezel navigation buttons
-      this.makeArcBtn(5, 124, 87, 218, 'viewer_prev.png', () => this.stepOffset(1))
-      this.makeArcBtn(374, 124, 87, 218, 'viewer_next.png', () => this.stepOffset(-1))
-      this.makeArcBtn(94, 353, 136, 108, 'viewer_open_phone.png', () => this.openOnPhone())
-      this.makeArcBtn(236, 353, 136, 108, 'viewer_delete.png', () => this.deleteCurrent())
+      // Left & right crescent bezel buttons (x: 4..68 and x: 398..462, y: 120..346)
+      this.makeArcBtn(4, 120, 64, 226, 'viewer_prev.png', () => {
+        if (!this.state.confirmOpen) this.stepOffset(1)
+      })
+      this.makeArcBtn(398, 120, 64, 226, 'viewer_next.png', () => {
+        if (!this.state.confirmOpen) this.stepOffset(-1)
+      })
 
-      // Center 280x280 media frame
+      // Bottom crescent bezel buttons (y: 398..462)
+      this.makeArcBtn(82, 398, 148, 64, 'viewer_open_phone.png', () => {
+        if (!this.state.confirmOpen) this.openOnPhone()
+      })
+      this.makeArcBtn(236, 398, 148, 64, 'viewer_delete.png', () => {
+        if (!this.state.confirmOpen) this.showDeleteConfirm()
+      })
+
+      // Center maximum inscribed square: 324x324 (x: 71..395, y: 71..395)
       const frame = hmUI.createWidget(hmUI.widget.FILL_RECT, {
-        x: 91,
-        y: 66,
-        w: 284,
-        h: 284,
-        radius: 24,
+        x: 71,
+        y: 71,
+        w: 324,
+        h: 324,
+        radius: 16,
         color: 0x11141d
       })
 
       this.photoImg = hmUI.createWidget(hmUI.widget.IMG, {
-        x: 93,
-        y: 68,
-        w: 280,
-        h: 280,
+        x: 71,
+        y: 71,
+        w: 324,
+        h: 324,
+        auto_scale: true,
         src: ''
       })
 
       this.emptyText = hmUI.createWidget(hmUI.widget.TEXT, {
-        x: 103,
-        y: 176,
-        w: 260,
-        h: 68,
+        x: 93,
+        y: 196,
+        w: 280,
+        h: 74,
         text: 'Đang tải...',
         color: 0x64748b,
         text_size: 18,
         align_h: hmUI.align.CENTER_H,
+        align_v: hmUI.align.CENTER_V,
         text_style: hmUI.text_style.WRAP
       })
 
       const bindMediaTouch = (w) => {
         w.addEventListener(hmUI.event.CLICK_DOWN, (info) => {
+          if (this.state.confirmOpen) return
           this.state.downX = info.x
         })
         w.addEventListener(hmUI.event.CLICK_UP, (info) => {
+          if (this.state.confirmOpen) return
           const dx = info.x - this.state.downX
           if (dx <= -42) {
             this.stepOffset(1)
           } else if (dx >= 42) {
             this.stepOffset(-1)
-          } else if (!this.state.loading) {
+          } else if (!this.state.loading && !this.state.deleting) {
             this.loadMedia(this.state.offset)
           }
         })
@@ -88,7 +120,15 @@ Page(
       bindMediaTouch(this.photoImg)
       bindMediaTouch(this.emptyText)
 
+      this.buildDeleteOverlay()
       this.loadMedia(0)
+    },
+
+    onDestroy() {
+      if (this.state.lastFilePath) {
+        this.removeWatchFile(this.state.lastFilePath)
+        this.state.lastFilePath = ''
+      }
     },
 
     makeArcBtn(x, y, w, h, src, onTap) {
@@ -97,11 +137,289 @@ Page(
       return img
     },
 
+    buildDeleteOverlay() {
+      const widgets = []
+      const add = (w) => {
+        w.setProperty(hmUI.prop.VISIBLE, false)
+        widgets.push(w)
+        return w
+      }
+
+      // Dimmed full-screen scrim to block taps behind overlay
+      const scrim = add(
+        hmUI.createWidget(hmUI.widget.FILL_RECT, {
+          x: 0,
+          y: 0,
+          w: 466,
+          h: 466,
+          color: 0x05070d,
+          alpha: 225
+        })
+      )
+      scrim.addEventListener(hmUI.event.CLICK_UP, () => {})
+
+      // Modal card
+      add(
+        hmUI.createWidget(hmUI.widget.FILL_RECT, {
+          x: 53,
+          y: 112,
+          w: 360,
+          h: 242,
+          radius: 28,
+          color: 0x161b26
+        })
+      )
+      add(
+        hmUI.createWidget(hmUI.widget.STROKE_RECT, {
+          x: 53,
+          y: 112,
+          w: 360,
+          h: 242,
+          radius: 28,
+          line_width: 2,
+          color: 0x334155
+        })
+      )
+
+      add(
+        hmUI.createWidget(hmUI.widget.TEXT, {
+          x: 73,
+          y: 128,
+          w: 320,
+          h: 34,
+          text: 'Xoá mục này?',
+          color: 0xf8fafc,
+          text_size: 24,
+          align_h: hmUI.align.CENTER_H,
+          align_v: hmUI.align.CENTER_V
+        })
+      )
+
+      this.delSubText = add(
+        hmUI.createWidget(hmUI.widget.TEXT, {
+          x: 73,
+          y: 162,
+          w: 320,
+          h: 28,
+          text: '',
+          color: 0x94a3b8,
+          text_size: 18,
+          align_h: hmUI.align.CENTER_H,
+          align_v: hmUI.align.CENTER_V
+        })
+      )
+
+      // Slide-to-Delete track
+      add(
+        hmUI.createWidget(hmUI.widget.FILL_RECT, {
+          x: TRACK_X,
+          y: TRACK_Y,
+          w: TRACK_W,
+          h: TRACK_H,
+          radius: 30,
+          color: 0x2a1419
+        })
+      )
+      this.sliderFill = add(
+        hmUI.createWidget(hmUI.widget.FILL_RECT, {
+          x: TRACK_X,
+          y: TRACK_Y,
+          w: THUMB_SIZE + 8,
+          h: TRACK_H,
+          radius: 30,
+          color: 0x7f1d1d
+        })
+      )
+      add(
+        hmUI.createWidget(hmUI.widget.STROKE_RECT, {
+          x: TRACK_X,
+          y: TRACK_Y,
+          w: TRACK_W,
+          h: TRACK_H,
+          radius: 30,
+          line_width: 2,
+          color: 0x7f1d1d
+        })
+      )
+
+      this.sliderLabel = add(
+        hmUI.createWidget(hmUI.widget.TEXT, {
+          x: TRACK_X + 52,
+          y: TRACK_Y + 10,
+          w: TRACK_W - 64,
+          h: 40,
+          text: 'Trượt phải để Xoá >>',
+          color: 0xfca5a5,
+          text_size: 17,
+          align_h: hmUI.align.CENTER_H,
+          align_v: hmUI.align.CENTER_V
+        })
+      )
+
+      this.sliderThumb = add(
+        hmUI.createWidget(hmUI.widget.FILL_RECT, {
+          x: THUMB_MIN_X,
+          y: TRACK_Y + 4,
+          w: THUMB_SIZE,
+          h: THUMB_SIZE,
+          radius: 26,
+          color: 0xef4444
+        })
+      )
+      this.sliderThumbText = add(
+        hmUI.createWidget(hmUI.widget.TEXT, {
+          x: THUMB_MIN_X,
+          y: TRACK_Y + 4,
+          w: THUMB_SIZE,
+          h: THUMB_SIZE,
+          text: '>>',
+          color: 0xffffff,
+          text_size: 20,
+          align_h: hmUI.align.CENTER_H,
+          align_v: hmUI.align.CENTER_V
+        })
+      )
+
+      // Transparent touch-capture layer over the entire track for smooth dragging
+      const touchZone = add(
+        hmUI.createWidget(hmUI.widget.TEXT, {
+          x: TRACK_X,
+          y: TRACK_Y - 8,
+          w: TRACK_W,
+          h: TRACK_H + 16,
+          text: ''
+        })
+      )
+
+      const finishSlide = () => {
+        if (!this.state.sliding) return
+        this.state.sliding = false
+        const progress = (this.state.sliderThumbX - THUMB_MIN_X) / SLIDE_SPAN
+        if (progress >= 0.7) {
+          this.hideDeleteConfirm()
+          this.deleteCurrent()
+        } else {
+          this.resetSlider()
+        }
+      }
+
+      touchZone.addEventListener(hmUI.event.CLICK_DOWN, (info) => {
+        if (!this.state.confirmOpen) return
+        if (info.x <= this.state.sliderThumbX + THUMB_SIZE + 30) {
+          this.state.sliding = true
+          this.state.slideStartX = info.x
+        }
+      })
+      touchZone.addEventListener(hmUI.event.MOVE, (info) => {
+        if (!this.state.sliding || !this.state.confirmOpen) return
+        const dx = info.x - this.state.slideStartX
+        const nx = Math.max(THUMB_MIN_X, Math.min(THUMB_MAX_X, Math.round(THUMB_MIN_X + dx)))
+        this.updateSliderPos(nx)
+      })
+      touchZone.addEventListener(hmUI.event.CLICK_UP, finishSlide)
+      touchZone.addEventListener(hmUI.event.MOVE_OUT, finishSlide)
+
+      // Safe Cancel button
+      add(
+        hmUI.createWidget(hmUI.widget.BUTTON, {
+          x: 133,
+          y: 284,
+          w: 200,
+          h: 52,
+          radius: 26,
+          normal_color: 0x334155,
+          press_color: 0x475569,
+          text: 'Hủy',
+          text_size: 20,
+          color: 0xf8fafc,
+          click_func: () => this.hideDeleteConfirm()
+        })
+      )
+
+      this.deleteOverlayWidgets = widgets
+    },
+
+    updateSliderPos(nx) {
+      this.state.sliderThumbX = nx
+      const progress = (nx - THUMB_MIN_X) / SLIDE_SPAN
+      const fillW = Math.min(TRACK_W, Math.max(THUMB_SIZE + 8, nx - TRACK_X + THUMB_SIZE + 4))
+      if (this.sliderThumb) {
+        this.sliderThumb.setProperty(hmUI.prop.X, nx)
+        this.sliderThumb.setProperty(hmUI.prop.COLOR, progress >= 0.7 ? 0xdc2626 : 0xef4444)
+      }
+      if (this.sliderThumbText) {
+        this.sliderThumbText.setProperty(hmUI.prop.X, nx)
+      }
+      if (this.sliderFill) {
+        this.sliderFill.setProperty(hmUI.prop.W, fillW)
+      }
+      if (this.sliderLabel) {
+        this.sliderLabel.setProperty(hmUI.prop.MORE, {
+          text: progress >= 0.7 ? 'Thả tay để Xoá' : 'Trượt phải để Xoá >>',
+          color: progress >= 0.7 ? 0xffffff : 0xfca5a5
+        })
+      }
+    },
+
+    resetSlider() {
+      this.state.sliding = false
+      this.updateSliderPos(THUMB_MIN_X)
+    },
+
+    showDeleteConfirm() {
+      if (this.state.deleting) return
+      if (!this.state.mediaId && this.state.total <= 0) return
+      this.state.confirmOpen = true
+      this.resetSlider()
+      if (this.delSubText) {
+        const idx = (this.state.offset || 0) + 1
+        const tot = this.state.total || idx
+        const tag = this.state.mediaType === 'video' ? 'Video' : 'Ảnh'
+        this.delSubText.setProperty(hmUI.prop.MORE, { text: `${tag} ${idx}/${tot}` })
+      }
+      if (this.deleteOverlayWidgets) {
+        for (let i = 0; i < this.deleteOverlayWidgets.length; i++) {
+          this.deleteOverlayWidgets[i].setProperty(hmUI.prop.VISIBLE, true)
+        }
+      }
+    },
+
+    hideDeleteConfirm() {
+      this.state.confirmOpen = false
+      this.state.sliding = false
+      if (this.deleteOverlayWidgets) {
+        for (let i = 0; i < this.deleteOverlayWidgets.length; i++) {
+          this.deleteOverlayWidgets[i].setProperty(hmUI.prop.VISIBLE, false)
+        }
+      }
+    },
+
+    removeWatchFile(filePath) {
+      if (!filePath) return
+      try {
+        const rel = String(filePath).replace(/^data:\/\//, '')
+        rmSync({ path: rel })
+      } catch (e) {}
+    },
+
     onReceivedFile(fileObj) {
       if (!fileObj) return
+      const params = fileObj.params || {}
+      const fileReqId = params.reqId !== undefined ? Number(params.reqId) : null
+
       const applyFile = () => {
-        if (!this.photoImg || !fileObj.filePath) return
+        if (!fileObj.filePath) return
+        if (fileReqId !== null && fileReqId !== this.state.activeReqId) {
+          this.removeWatchFile(fileObj.filePath)
+          return
+        }
+        if (!this.photoImg) return
+        const prevPath = this.state.lastFilePath
         this.photoImg.setProperty(hmUI.prop.SRC, fileObj.filePath)
+        this.state.lastFilePath = fileObj.filePath
+        if (prevPath && prevPath !== fileObj.filePath) {
+          this.removeWatchFile(prevPath)
+        }
         if (this.emptyText) {
           this.emptyText.setProperty(hmUI.prop.MORE, { text: '' })
         }
@@ -120,7 +438,9 @@ Page(
         if (st === 'transferred') {
           applyFile()
         } else if (st === 'error' || st === 'canceled') {
-          this.setHeader('Lỗi truyền ảnh', 0xf87171)
+          if (fileReqId === null || fileReqId === this.state.activeReqId) {
+            this.setHeader('Lỗi truyền ảnh', 0xf87171)
+          }
         }
       })
     },
@@ -132,7 +452,7 @@ Page(
     },
 
     stepOffset(delta) {
-      if (this.state.loading) return
+      if (this.state.deleting) return
       const next = this.state.offset + delta
       if (next < 0) return
       if (this.state.total > 0 && next >= this.state.total) return
@@ -144,13 +464,13 @@ Page(
       this.state.loading = true
       this.state.offset = offset
       this.setHeader('Đang tải...', 0x38bdf8)
-      if (this.emptyText) {
+      if (this.emptyText && !this.state.lastFilePath) {
         this.emptyText.setProperty(hmUI.prop.MORE, { text: 'Đang tải...' })
       }
       try {
         const res = await this.request({
           method: 'FETCH_PHOTO',
-          params: { offset }
+          params: { offset, reqId }
         })
         if (reqId !== this.state.activeReqId) return
         if (res && res.ok) {
@@ -159,7 +479,9 @@ Page(
           this.state.total = res.count || 0
           this.state.offset = typeof res.offset === 'number' ? res.offset : offset
           const tag = this.state.mediaType === 'video' ? 'Video' : 'Ảnh'
-          this.setHeader(`Đang nhận ${tag} ${this.state.offset + 1}/${this.state.total || 1}...`, 0x38bdf8)
+          this.setHeader(`${tag} ${this.state.offset + 1}/${this.state.total || 1}`, 0x38bdf8)
+        } else if (res && res.stale) {
+          return
         } else {
           const msg = (res && res.error) || 'Chưa có ảnh/video'
           this.setHeader('Chưa mở quyền', 0xf87171)
@@ -182,7 +504,7 @@ Page(
     },
 
     async openOnPhone() {
-      if (!this.state.mediaId) return
+      if (!this.state.mediaId || this.state.deleting) return
       this.setHeader('Đang mở trên ĐT...', 0x38bdf8)
       try {
         await this.request({
@@ -199,7 +521,8 @@ Page(
     },
 
     async deleteCurrent() {
-      if (this.state.loading) return
+      if (this.state.deleting) return
+      this.state.deleting = true
       this.state.loading = true
       this.setHeader('Đang xoá...', 0xfacc15)
       try {
@@ -210,6 +533,7 @@ Page(
         if (res && res.ok) {
           this.setHeader('Đã xoá', 0x4ade80)
           const nextOffset = this.state.total > 1 ? Math.min(this.state.offset, this.state.total - 2) : 0
+          this.state.deleting = false
           this.state.loading = false
           this.loadMedia(Math.max(0, nextOffset))
           return
@@ -218,6 +542,7 @@ Page(
       } catch (e) {
         this.setHeader('Lỗi Bridge', 0xf87171)
       }
+      this.state.deleting = false
       this.state.loading = false
     }
   })
