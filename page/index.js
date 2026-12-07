@@ -1,6 +1,5 @@
 import * as hmUI from '@zos/ui'
 import { BasePage } from '@zeppos/zml/base-page'
-import { Vibrator, VIBRATOR_SCENE_SHORT_LIGHT } from '@zos/sensor'
 import { onGesture, offGesture, GESTURE_UP, GESTURE_DOWN, GESTURE_LEFT } from '@zos/interaction'
 
 const LABELS = {
@@ -19,11 +18,6 @@ Page(
     },
 
     onInit() {
-      try {
-        this.vibrator = new Vibrator()
-      } catch (e) {
-        this.vibrator = null
-      }
       this.gestureCallback = (ev) => {
         if (ev === GESTURE_UP) {
           this.sendCmd('next')
@@ -155,15 +149,6 @@ Page(
       })
     },
 
-    buzz() {
-      if (!this.vibrator) return
-      try {
-        this.vibrator.stop()
-        this.vibrator.setMode(VIBRATOR_SCENE_SHORT_LIGHT)
-        this.vibrator.start()
-      } catch (e) {}
-    },
-
     setStatus(text, color) {
       if (!this.statusText) return
       this.statusText.setProperty(hmUI.prop.MORE, { text, color })
@@ -172,7 +157,6 @@ Page(
     sendCmd(action) {
       if (this.state.busy) return
       this.state.busy = true
-      this.buzz()
       const label = LABELS[action] || action
       this.setStatus('Đang gửi: ' + label, 0xfacc15)
 
