@@ -13,8 +13,8 @@ const LABELS = {
   vol_down: 'Âm −'
 }
 
-const TAP_DELAY_MS = 260
-const SWIPE_DEBOUNCE_MS = 320
+const TAP_DELAY_MS = 175
+const SWIPE_DEBOUNCE_MS = 280
 
 Page(
   BasePage({
@@ -42,6 +42,12 @@ Page(
           return true
         }
         return false
+      }
+    },
+
+    onCall(req) {
+      if (req && req.method === 'BRIDGE_ERR') {
+        this.setStatus('Lỗi Bridge', 0xf87171, true)
       }
     },
 
@@ -73,10 +79,10 @@ Page(
 
       pad.addEventListener(hmUI.event.CLICK_UP, (info) => {
         if (
-          this.state.downX >= 18 &&
-          this.state.downX <= 92 &&
-          this.state.downY >= 140 &&
-          this.state.downY <= 326
+          this.state.downX >= 14 &&
+          this.state.downX <= 98 &&
+          this.state.downY >= 134 &&
+          this.state.downY <= 332
         ) {
           return
         }
@@ -139,11 +145,11 @@ Page(
       })
 
       const volPill = hmUI.createWidget(hmUI.widget.FILL_RECT, {
-        x: 26,
-        y: 148,
-        w: 56,
-        h: 170,
-        radius: 28,
+        x: 20,
+        y: 142,
+        w: 68,
+        h: 182,
+        radius: 34,
         color: 0x161922
       })
       volPill.addEventListener(hmUI.event.CLICK_UP, (info) => {
@@ -151,16 +157,16 @@ Page(
       })
 
       hmUI.createWidget(hmUI.widget.FILL_RECT, {
-        x: 38,
+        x: 34,
         y: 233,
-        w: 32,
+        w: 40,
         h: 1,
         color: 0x2a3040
       })
 
       const volUpImg = hmUI.createWidget(hmUI.widget.IMG, {
         x: 28,
-        y: 154,
+        y: 150,
         w: 52,
         h: 74,
         src: 'vol_up.png'
@@ -171,7 +177,7 @@ Page(
 
       const volDownImg = hmUI.createWidget(hmUI.widget.IMG, {
         x: 28,
-        y: 238,
+        y: 242,
         w: 52,
         h: 74,
         src: 'vol_down.png'
@@ -220,7 +226,7 @@ Page(
           if (this.statusText) {
             this.statusText.setProperty(hmUI.prop.MORE, { text: '', color: 0xf8fafc })
           }
-        }, 1100)
+        }, 900)
       }
     },
 
@@ -228,12 +234,7 @@ Page(
       const label = LABELS[action] || action
       const color = action === 'like' ? 0xf43f5e : 0x38bdf8
       this.setStatus(label, color, true)
-
-      sendBridgeCmd(this, action, (ok, netErr) => {
-        if (!ok) {
-          this.setStatus(netErr ? 'Mất kết nối' : 'Lỗi Bridge', 0xf87171, true)
-        }
-      })
+      sendBridgeCmd(this, action)
     },
 
     onDestroy() {

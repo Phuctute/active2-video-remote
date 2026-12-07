@@ -12,30 +12,42 @@ AppSideService(
       return url.replace(/\/+$/, '')
     },
 
-    async onRequest(req, res) {
-      if (req.method !== 'CMD') {
-        res(null, { ok: false, error: 'Unknown method' })
-        return
-      }
-
-      const action = req.params && req.params.action
-      if (!action) {
-        res(null, { ok: false, error: 'Missing action' })
-        return
-      }
-
+    async forwardAction(action) {
+      if (!action) return { ok: false, error: 'Missing action' }
       const targetUrl = `${this.getBaseUrl()}/${action}`
       try {
         const resp = await this.fetch({
           url: targetUrl,
           method: 'GET',
-          timeout: 3000
+          timeout: 2000
         })
         const ok = resp && resp.status >= 200 && resp.status < 400
-        res(null, { ok, status: resp ? resp.status : 0 })
+        return { ok, status: resp ? resp.status : 0 }
       } catch (err) {
-        res(null, { ok: false, error: String(err && err.message ? err.message : err) })
+        return { ok: false, error: String(err && err.message ? err.message : err) }
       }
+    },
+
+    onCall(req) {
+      if (!req || req.method !== 'CMD') return
+      const action = req.params && req.params.action
+      this.forwardAction(action).then((result) => {
+        if (!result.ok) {
+          try {
+            this.call({ method: 'BRIDGE_ERR', params: { action } })
+          } catch (e) {}
+        }
+      })
+    },
+
+    async onRequest(req, res) {
+      if (req.method !== 'CMD') {
+        res(null, { ok: false, error: 'Unknown method' })
+        return
+      }
+      const action = req.params && req.params.action
+      const result = await this.forwardAction(action)
+      res(null, result)
     }
   })
 )
