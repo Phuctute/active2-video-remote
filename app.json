@@ -27,7 +27,9 @@
       "module": {
         "page": {
           "pages": [
-            "page/index"
+            "page/index",
+            "page/video",
+            "page/camera"
           ]
         },
         "app-side": {
