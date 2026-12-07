@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="accessibility_service_description">Nhận lệnh HTTP cục bộ (cổng 8080) từ đồng hồ Amazfit để vuốt chuyển video, thả tim, phát/dừng và chỉnh âm lượng.</string>
+</resources>

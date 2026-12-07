@@ -54,6 +54,57 @@ Page(
     build() {
       onGesture({ callback: this.gestureCallback })
 
+      const bindTouch = (widget) => {
+        widget.addEventListener(hmUI.event.CLICK_DOWN, (info) => {
+          this.state.downX = info.x
+          this.state.downY = info.y
+          this.state.moved = false
+        })
+
+        widget.addEventListener(hmUI.event.MOVE, (info) => {
+          if (
+            Math.abs(info.x - this.state.downX) > 16 ||
+            Math.abs(info.y - this.state.downY) > 16
+          ) {
+            this.state.moved = true
+          }
+        })
+
+        widget.addEventListener(hmUI.event.CLICK_UP, (info) => {
+          if (
+            this.state.downX >= 14 &&
+            this.state.downX <= 98 &&
+            this.state.downY >= 134 &&
+            this.state.downY <= 332
+          ) {
+            return
+          }
+
+          const dx = info.x - this.state.downX
+          const dy = info.y - this.state.downY
+          const absX = Math.abs(dx)
+          const absY = Math.abs(dy)
+
+          if (absY >= 40 && absY >= absX * 1.1) {
+            this.clearTapTimer()
+            this.triggerSwipe(dy < 0 ? 'next' : 'prev')
+            return
+          }
+
+          if (absX >= 45 && absX > absY * 1.2) {
+            this.clearTapTimer()
+            if (dx < 0) {
+              this.triggerSwipe('back')
+            }
+            return
+          }
+
+          if (!this.state.moved || (absX < 25 && absY < 25)) {
+            this.handleTap()
+          }
+        })
+      }
+
       const pad = hmUI.createWidget(hmUI.widget.FILL_RECT, {
         x: 0,
         y: 0,
@@ -61,57 +112,9 @@ Page(
         h: 466,
         color: 0x000000
       })
+      bindTouch(pad)
 
-      pad.addEventListener(hmUI.event.CLICK_DOWN, (info) => {
-        this.state.downX = info.x
-        this.state.downY = info.y
-        this.state.moved = false
-      })
-
-      pad.addEventListener(hmUI.event.MOVE, (info) => {
-        if (
-          Math.abs(info.x - this.state.downX) > 16 ||
-          Math.abs(info.y - this.state.downY) > 16
-        ) {
-          this.state.moved = true
-        }
-      })
-
-      pad.addEventListener(hmUI.event.CLICK_UP, (info) => {
-        if (
-          this.state.downX >= 14 &&
-          this.state.downX <= 98 &&
-          this.state.downY >= 134 &&
-          this.state.downY <= 332
-        ) {
-          return
-        }
-
-        const dx = info.x - this.state.downX
-        const dy = info.y - this.state.downY
-        const absX = Math.abs(dx)
-        const absY = Math.abs(dy)
-
-        if (absY >= 40 && absY >= absX * 1.1) {
-          this.clearTapTimer()
-          this.triggerSwipe(dy < 0 ? 'next' : 'prev')
-          return
-        }
-
-        if (absX >= 45 && absX > absY * 1.2) {
-          this.clearTapTimer()
-          if (dx < 0) {
-            this.triggerSwipe('back')
-          }
-          return
-        }
-
-        if (!this.state.moved || (absX < 25 && absY < 25)) {
-          this.handleTap()
-        }
-      })
-
-      hmUI.createWidget(hmUI.widget.TEXT, {
+      const titleText = hmUI.createWidget(hmUI.widget.TEXT, {
         x: 113,
         y: 44,
         w: 240,
@@ -121,6 +124,7 @@ Page(
         text_size: 16,
         align_h: hmUI.align.CENTER_H
       })
+      bindTouch(titleText)
 
       this.statusText = hmUI.createWidget(hmUI.widget.TEXT, {
         x: 106,
@@ -132,8 +136,9 @@ Page(
         text_size: 28,
         align_h: hmUI.align.CENTER_H
       })
+      bindTouch(this.statusText)
 
-      hmUI.createWidget(hmUI.widget.TEXT, {
+      const hintText = hmUI.createWidget(hmUI.widget.TEXT, {
         x: 100,
         y: 246,
         w: 328,
@@ -143,6 +148,7 @@ Page(
         text_size: 15,
         align_h: hmUI.align.CENTER_H
       })
+      bindTouch(hintText)
 
       const volPill = hmUI.createWidget(hmUI.widget.FILL_RECT, {
         x: 20,
