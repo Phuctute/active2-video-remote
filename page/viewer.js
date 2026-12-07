@@ -1,15 +1,16 @@
 import * as hmUI from '@zos/ui'
 import { BasePage } from '@zeppos/zml/base-page'
-import { back } from '@zos/router'
 
 Page(
   BasePage({
     state: {
       offset: 0,
       total: 0,
-      photoId: '',
+      mediaId: '',
+      mediaType: 'photo',
       loading: false,
-      activeReqId: 0
+      activeReqId: 0,
+      downX: 0
     },
 
     build() {
@@ -22,138 +23,92 @@ Page(
       })
 
       this.headerText = hmUI.createWidget(hmUI.widget.TEXT, {
-        x: 133,
-        y: 24,
-        w: 200,
-        h: 30,
-        text: 'Đang tải ảnh...',
+        x: 113,
+        y: 22,
+        w: 240,
+        h: 32,
+        text: 'Đang tải...',
         color: 0x94a3b8,
         text_size: 18,
         align_h: hmUI.align.CENTER_H
       })
 
-      // Photo frame 280x280 centered safely inside 466x466 round screen
-      hmUI.createWidget(hmUI.widget.FILL_RECT, {
+      // Circular bezel navigation buttons
+      this.makeArcBtn(5, 124, 87, 218, 'viewer_prev.png', () => this.stepOffset(1))
+      this.makeArcBtn(374, 124, 87, 218, 'viewer_next.png', () => this.stepOffset(-1))
+      this.makeArcBtn(94, 353, 136, 108, 'viewer_open_phone.png', () => this.openOnPhone())
+      this.makeArcBtn(236, 353, 136, 108, 'viewer_delete.png', () => this.deleteCurrent())
+
+      // Center 280x280 media frame
+      const frame = hmUI.createWidget(hmUI.widget.FILL_RECT, {
         x: 91,
-        y: 62,
+        y: 66,
         w: 284,
         h: 284,
-        radius: 18,
-        color: 0x11131a
+        radius: 24,
+        color: 0x11141d
       })
 
       this.photoImg = hmUI.createWidget(hmUI.widget.IMG, {
         x: 93,
-        y: 64,
+        y: 68,
         w: 280,
         h: 280,
         src: ''
       })
-      this.photoImg.addEventListener(hmUI.event.CLICK_UP, () => {
-        if (!this.state.loading) this.loadPhoto(this.state.offset)
-      })
 
       this.emptyText = hmUI.createWidget(hmUI.widget.TEXT, {
         x: 103,
-        y: 184,
+        y: 176,
         w: 260,
-        h: 40,
+        h: 68,
         text: 'Đang tải...',
         color: 0x64748b,
-        text_size: 20,
-        align_h: hmUI.align.CENTER_H
+        text_size: 18,
+        align_h: hmUI.align.CENTER_H,
+        text_style: hmUI.text_style.WRAP
       })
 
-      // Bottom controls: ‹ Older | Xoá | › Newer (or Đóng)
-      this.makePillBtn({
-        x: 102,
-        y: 356,
-        w: 72,
-        h: 58,
-        radius: 29,
-        bg: 0x161922,
-        text: '‹',
-        textSize: 28,
-        color: 0xe2e8f0,
-        onTap: () => this.stepOffset(1)
-      })
-
-      this.makePillBtn({
-        x: 182,
-        y: 356,
-        w: 102,
-        h: 58,
-        radius: 29,
-        bg: 0x2d1219,
-        text: 'Xoá',
-        textSize: 21,
-        color: 0xfca5a5,
-        onTap: () => this.deleteCurrent()
-      })
-
-      this.nextBtn = this.makePillBtn({
-        x: 292,
-        y: 356,
-        w: 72,
-        h: 58,
-        radius: 29,
-        bg: 0x161922,
-        text: '✕',
-        textSize: 22,
-        color: 0xe2e8f0,
-        onTap: () => {
-          if (this.state.offset > 0) {
+      const bindMediaTouch = (w) => {
+        w.addEventListener(hmUI.event.CLICK_DOWN, (info) => {
+          this.state.downX = info.x
+        })
+        w.addEventListener(hmUI.event.CLICK_UP, (info) => {
+          const dx = info.x - this.state.downX
+          if (dx <= -42) {
+            this.stepOffset(1)
+          } else if (dx >= 42) {
             this.stepOffset(-1)
-          } else {
-            try {
-              back()
-            } catch (e) {}
+          } else if (!this.state.loading) {
+            this.loadMedia(this.state.offset)
           }
-        }
-      })
+        })
+      }
+      bindMediaTouch(frame)
+      bindMediaTouch(this.photoImg)
+      bindMediaTouch(this.emptyText)
 
-      this.loadPhoto(0)
+      this.loadMedia(0)
     },
 
-    makePillBtn({ x, y, w, h, radius, bg, text, textSize, color, onTap }) {
-      const rect = hmUI.createWidget(hmUI.widget.FILL_RECT, {
-        x,
-        y,
-        w,
-        h,
-        radius,
-        color: bg
-      })
-      rect.addEventListener(hmUI.event.CLICK_UP, onTap)
-
-      const labelH = Math.min(h, textSize + 14)
-      const labelY = y + Math.floor((h - labelH) / 2)
-      const label = hmUI.createWidget(hmUI.widget.TEXT, {
-        x,
-        y: labelY,
-        w,
-        h: labelH,
-        text,
-        color,
-        text_size: textSize,
-        align_h: hmUI.align.CENTER_H
-      })
-      label.addEventListener(hmUI.event.CLICK_UP, onTap)
-      return { rect, label }
+    makeArcBtn(x, y, w, h, src, onTap) {
+      const img = hmUI.createWidget(hmUI.widget.IMG, { x, y, w, h, src })
+      img.addEventListener(hmUI.event.CLICK_UP, onTap)
+      return img
     },
 
     onReceivedFile(fileObj) {
       if (!fileObj) return
       const applyFile = () => {
         if (!this.photoImg || !fileObj.filePath) return
-        const path = fileObj.filePath
-        this.photoImg.setProperty(hmUI.prop.SRC, path)
+        this.photoImg.setProperty(hmUI.prop.SRC, fileObj.filePath)
         if (this.emptyText) {
           this.emptyText.setProperty(hmUI.prop.MORE, { text: '' })
         }
         const idx = (this.state.offset || 0) + 1
         const tot = this.state.total || idx
-        this.setHeader(`Ảnh ${idx}/${tot}`, 0xe2e8f0)
+        const tag = this.state.mediaType === 'video' ? 'Video' : 'Ảnh'
+        this.setHeader(`${tag} ${idx}/${tot}`, 0xe2e8f0)
       }
 
       if (fileObj.readyState === 'transferred') {
@@ -176,28 +131,19 @@ Page(
       }
     },
 
-    updateNextBtn() {
-      if (!this.nextBtn) return
-      this.nextBtn.label.setProperty(hmUI.prop.MORE, {
-        text: this.state.offset > 0 ? '›' : '✕',
-        text_size: this.state.offset > 0 ? 28 : 22
-      })
-    },
-
     stepOffset(delta) {
       if (this.state.loading) return
       const next = this.state.offset + delta
       if (next < 0) return
       if (this.state.total > 0 && next >= this.state.total) return
-      this.loadPhoto(next)
+      this.loadMedia(next)
     },
 
-    async loadPhoto(offset) {
+    async loadMedia(offset) {
       const reqId = ++this.state.activeReqId
       this.state.loading = true
       this.state.offset = offset
-      this.updateNextBtn()
-      this.setHeader('Đang tải ảnh...', 0x38bdf8)
+      this.setHeader('Đang tải...', 0x38bdf8)
       if (this.emptyText) {
         this.emptyText.setProperty(hmUI.prop.MORE, { text: 'Đang tải...' })
       }
@@ -208,14 +154,15 @@ Page(
         })
         if (reqId !== this.state.activeReqId) return
         if (res && res.ok) {
-          this.state.photoId = res.id || ''
+          this.state.mediaId = res.id || ''
+          this.state.mediaType = res.mediaType || 'photo'
           this.state.total = res.count || 0
           this.state.offset = typeof res.offset === 'number' ? res.offset : offset
-          this.updateNextBtn()
-          this.setHeader(`Đang nhận ${this.state.offset + 1}/${this.state.total || 1}...`, 0x38bdf8)
+          const tag = this.state.mediaType === 'video' ? 'Video' : 'Ảnh'
+          this.setHeader(`Đang nhận ${tag} ${this.state.offset + 1}/${this.state.total || 1}...`, 0x38bdf8)
         } else {
-          const msg = (res && res.error) || 'Không có ảnh'
-          this.setHeader(msg, 0xf87171)
+          const msg = (res && res.error) || 'Chưa có ảnh/video'
+          this.setHeader('Chưa mở quyền', 0xf87171)
           if (this.emptyText) {
             this.emptyText.setProperty(hmUI.prop.MORE, { text: msg })
           }
@@ -224,7 +171,7 @@ Page(
         if (reqId === this.state.activeReqId) {
           this.setHeader('Lỗi Bridge', 0xf87171)
           if (this.emptyText) {
-            this.emptyText.setProperty(hmUI.prop.MORE, { text: 'Lỗi kết nối' })
+            this.emptyText.setProperty(hmUI.prop.MORE, { text: 'Kiểm tra app Bridge\ntrên điện thoại' })
           }
         }
       } finally {
@@ -234,21 +181,40 @@ Page(
       }
     },
 
+    async openOnPhone() {
+      if (!this.state.mediaId) return
+      this.setHeader('Đang mở trên ĐT...', 0x38bdf8)
+      try {
+        await this.request({
+          method: 'CMD',
+          params: { action: `cam_open_media?id=${this.state.mediaId}&type=${this.state.mediaType}` }
+        })
+        const idx = (this.state.offset || 0) + 1
+        const tot = this.state.total || idx
+        const tag = this.state.mediaType === 'video' ? 'Video' : 'Ảnh'
+        this.setHeader(`${tag} ${idx}/${tot}`, 0xe2e8f0)
+      } catch (e) {
+        this.setHeader('Lỗi Bridge', 0xf87171)
+      }
+    },
+
     async deleteCurrent() {
       if (this.state.loading) return
       this.state.loading = true
-      this.setHeader('Đang xoá ảnh...', 0xfacc15)
+      this.setHeader('Đang xoá...', 0xfacc15)
       try {
-        const action = this.state.photoId ? `cam_delete?id=${this.state.photoId}` : 'cam_delete'
+        const action = this.state.mediaId
+          ? `cam_delete?id=${this.state.mediaId}&type=${this.state.mediaType}`
+          : 'cam_delete'
         const res = await this.request({ method: 'CMD', params: { action } })
         if (res && res.ok) {
-          this.setHeader('Đã xoá ảnh', 0x4ade80)
+          this.setHeader('Đã xoá', 0x4ade80)
           const nextOffset = this.state.total > 1 ? Math.min(this.state.offset, this.state.total - 2) : 0
           this.state.loading = false
-          this.loadPhoto(Math.max(0, nextOffset))
+          this.loadMedia(Math.max(0, nextOffset))
           return
         }
-        this.setHeader((res && res.error) || 'Chưa xoá được', 0xf87171)
+        this.setHeader((res && res.error) || 'Cần quyền xoá', 0xf87171)
       } catch (e) {
         this.setHeader('Lỗi Bridge', 0xf87171)
       }

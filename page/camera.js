@@ -77,13 +77,12 @@ Page(
       this.makeArcBtn(352, 94, 109, 136, 'arc_flip.png', () => this.runCmd('cam_flip', 'Đổi camera'))
       this.makeArcBtn(352, 236, 109, 136, 'arc_open.png', () => this.runCmd('cam_open', 'Đang mở Cam'))
 
-      // Bottom curved buttons: View on Watch & Delete latest photo
-      this.makeArcBtn(94, 352, 136, 109, 'arc_gallery.png', () => {
+      // Bottom wide curved Album button (opens Watch Album Viewer)
+      this.makeArcBtn(94, 352, 278, 109, 'arc_album_wide.png', () => {
         try {
           push({ url: 'page/viewer' })
         } catch (e) {}
       })
-      this.makeArcBtn(236, 352, 136, 109, 'arc_delete.png', () => this.deleteLatest())
 
       // Center status text above shutter
       this.statusText = hmUI.createWidget(hmUI.widget.TEXT, {
@@ -164,20 +163,6 @@ Page(
       })
       label.addEventListener(hmUI.event.CLICK_UP, onTap)
       return { rect, label }
-    },
-
-    async deleteLatest() {
-      this.setStatus('Đang xoá...', 0xfacc15, false)
-      try {
-        const res = await this.request({ method: 'CMD', params: { action: 'cam_delete' } })
-        if (res && res.ok) {
-          this.setStatus('Đã xoá ảnh', 0x4ade80, true)
-        } else {
-          this.setStatus((res && res.error) || 'Cần quyền xoá', 0xf87171, true)
-        }
-      } catch (e) {
-        this.setStatus('Lỗi Bridge', 0xf87171, true)
-      }
     },
 
     setMode(mode) {

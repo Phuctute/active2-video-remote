@@ -12,17 +12,21 @@ import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Matrix
+import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.Rect
+import android.graphics.RectF
 import android.media.AudioManager
 import android.media.ExifInterface
 import android.media.MediaScannerConnection
+import android.media.ThumbnailUtils
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
+import android.util.Size
 import android.view.KeyEvent
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
@@ -54,6 +58,10 @@ class RemoteAccessibilityService : AccessibilityService() {
     private var running = false
     @Volatile
     private var currentPkg: String = ""
+    @Volatile
+    private var holding2x = false
+    @Volatile
+    private var lastPermPromptTs = 0L
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -68,11 +76,14 @@ class RemoteAccessibilityService : AccessibilityService() {
         }
     }
 
-    override fun onInterrupt() {}
+    override fun onInterrupt() {
+        holding2x = false
+    }
 
     override fun onDestroy() {
         running = false
         isRunning = false
+        holding2x = false
         try {
             serverSocket?.close()
         } catch (_: Exception) {}
@@ -128,11 +139,11 @@ class RemoteAccessibilityService : AccessibilityService() {
 
             if (path == "/cam_latest_photo") {
                 val offset = query["offset"]?.toIntOrNull() ?: 0
-                val pngBytes = renderLatestPhotoPng(offset)
+                val pngBytes = renderLatestMediaPng(offset)
                 if (pngBytes != null) {
                     writeBytesResponse(socket, "200 OK", "image/png", pngBytes)
                 } else {
-                    val err = """{"ok":false,"error":"Không đọc được ảnh"}"""
+                    val err = """{"ok":false,"error":"Không đọc được ảnh/video"}"""
                     writeBytesResponse(socket, "404 Not Found", "application/json", err.toByteArray())
                 }
                 return
@@ -140,15 +151,26 @@ class RemoteAccessibilityService : AccessibilityService() {
 
             if (path == "/cam_latest_meta") {
                 val offset = query["offset"]?.toIntOrNull() ?: 0
-                val (code, body) = getLatestPhotoMeta(offset)
+                val (code, body) = getLatestMediaMeta(offset)
                 writeBytesResponse(socket, code, "application/json", body.toByteArray())
+                return
+            }
+
+            if (path == "/cam_open_media") {
+                lastAction = "cam_open_media"
+                val id = query["id"]?.toLongOrNull()
+                val type = query["type"] ?: "photo"
+                openMediaOnPhone(id, type)
+                val body = """{"ok":true,"action":"cam_open_media"}"""
+                writeBytesResponse(socket, "200 OK", "application/json", body.toByteArray())
                 return
             }
 
             if (path == "/cam_delete") {
                 lastAction = "cam_delete"
                 val id = query["id"]?.toLongOrNull()
-                val (ok, body) = deletePhotoSync(id)
+                val type = query["type"]
+                val (ok, body) = deleteMediaSync(id, type)
                 val code = if (ok) "200 OK" else "400 Bad Request"
                 writeBytesResponse(socket, code, "application/json", body.toByteArray())
                 return
@@ -160,9 +182,11 @@ class RemoteAccessibilityService : AccessibilityService() {
                 "/back" -> { performPhoneBack(); true }
                 "/like" -> { performDoubleTap(); true }
                 "/pause" -> { performPause(); true }
+                "/hold_start" -> { startHold2x(); true }
+                "/hold_end" -> { stopHold2x(); true }
                 "/vol_up" -> { adjustVolume(AudioManager.ADJUST_RAISE); true }
                 "/vol_down" -> { adjustVolume(AudioManager.ADJUST_LOWER); true }
-                "/cam_open" -> { openCamera(videoMode = false); true }
+                "/cam_open" -> { openCamera(videoMode = false, forceIntent = false); true }
                 "/cam_shutter" -> { triggerCameraShutter(); true }
                 "/cam_flip" -> { triggerCameraFlip(); true }
                 "/cam_photo" -> { switchCameraMode(video = false); true }
@@ -205,7 +229,7 @@ class RemoteAccessibilityService : AccessibilityService() {
         out.flush()
     }
 
-    private fun hasMediaReadPerm(): Boolean {
+    private fun hasImageReadPerm(): Boolean {
         val perm = if (Build.VERSION.SDK_INT >= 33) {
             Manifest.permission.READ_MEDIA_IMAGES
         } else {
@@ -214,36 +238,92 @@ class RemoteAccessibilityService : AccessibilityService() {
         return checkSelfPermission(perm) == PackageManager.PERMISSION_GRANTED
     }
 
-    private data class PhotoEntry(val id: Long, val name: String, val path: String, val count: Int, val offset: Int)
+    private fun hasVideoReadPerm(): Boolean {
+        val perm = if (Build.VERSION.SDK_INT >= 33) {
+            Manifest.permission.READ_MEDIA_VIDEO
+        } else {
+            Manifest.permission.READ_EXTERNAL_STORAGE
+        }
+        return checkSelfPermission(perm) == PackageManager.PERMISSION_GRANTED
+    }
 
-    private fun queryPhotoAtOffset(offset: Int, targetId: Long? = null): PhotoEntry? {
-        if (!hasMediaReadPerm()) return null
+    private fun hasAnyMediaReadPerm(): Boolean = hasImageReadPerm() || hasVideoReadPerm()
+
+    private fun bringPermissionPrompt() {
+        val now = System.currentTimeMillis()
+        if (now - lastPermPromptTs < 5000) return
+        lastPermPromptTs = now
+        mainHandler.post {
+            try {
+                val i = Intent(this, MainActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                startActivity(i)
+            } catch (_: Exception) {}
+        }
+    }
+
+    private data class MediaEntry(
+        val id: Long,
+        val mediaType: String, // "photo" | "video"
+        val name: String,
+        val path: String,
+        val count: Int,
+        val offset: Int
+    )
+
+    private fun mediaContentUri(id: Long, mediaType: String): Uri {
+        val base = if (mediaType == "video") {
+            MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+        } else {
+            MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+        }
+        return ContentUris.withAppendedId(base, id)
+    }
+
+    private fun queryMediaAtOffset(offset: Int, targetId: Long? = null): MediaEntry? {
+        if (!hasAnyMediaReadPerm()) return null
+
+        val types = ArrayList<Int>()
+        if (hasImageReadPerm()) types.add(MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE)
+        if (hasVideoReadPerm()) types.add(MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO)
+        if (types.isEmpty()) return null
+
+        val selection = "${MediaStore.Files.FileColumns.MEDIA_TYPE} IN (${types.joinToString(",")})"
         val projection = arrayOf(
-            MediaStore.Images.Media._ID,
-            MediaStore.Images.Media.DISPLAY_NAME,
-            MediaStore.Images.Media.DATA
+            MediaStore.Files.FileColumns._ID,
+            MediaStore.Files.FileColumns.MEDIA_TYPE,
+            MediaStore.Files.FileColumns.DISPLAY_NAME,
+            MediaStore.Files.FileColumns.DATA
         )
-        val sortOrder = "${MediaStore.Images.Media.DATE_ADDED} DESC, ${MediaStore.Images.Media._ID} DESC"
+        val sortOrder = "${MediaStore.Files.FileColumns.DATE_ADDED} DESC, ${MediaStore.Files.FileColumns._ID} DESC"
+
         contentResolver.query(
-            MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+            MediaStore.Files.getContentUri("external"),
             projection,
-            null,
+            selection,
             null,
             sortOrder
         )?.use { cursor ->
             val count = cursor.count
             if (count == 0) return null
-            val idCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
-            val nameCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DISPLAY_NAME)
-            val dataCol = cursor.getColumnIndex(MediaStore.Images.Media.DATA)
+            val idCol = cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns._ID)
+            val typeCol = cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns.MEDIA_TYPE)
+            val nameCol = cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns.DISPLAY_NAME)
+            val dataCol = cursor.getColumnIndex(MediaStore.Files.FileColumns.DATA)
+
+            fun rowToEntry(idx: Int): MediaEntry {
+                val id = cursor.getLong(idCol)
+                val mt = if (cursor.getInt(typeCol) == MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO) "video" else "photo"
+                val name = cursor.getString(nameCol) ?: ""
+                val path = if (dataCol >= 0) (cursor.getString(dataCol) ?: "") else ""
+                return MediaEntry(id, mt, name, path, count, idx)
+            }
 
             if (targetId != null) {
                 var idx = 0
                 while (cursor.moveToNext()) {
                     if (cursor.getLong(idCol) == targetId) {
-                        val name = cursor.getString(nameCol) ?: ""
-                        val path = if (dataCol >= 0) (cursor.getString(dataCol) ?: "") else ""
-                        return PhotoEntry(targetId, name, path, count, idx)
+                        return rowToEntry(idx)
                     }
                     idx++
                 }
@@ -252,76 +332,98 @@ class RemoteAccessibilityService : AccessibilityService() {
 
             val clamped = max(0, min(offset, count - 1))
             if (!cursor.moveToPosition(clamped)) return null
-            val id = cursor.getLong(idCol)
-            val name = cursor.getString(nameCol) ?: ""
-            val path = if (dataCol >= 0) (cursor.getString(dataCol) ?: "") else ""
-            return PhotoEntry(id, name, path, count, clamped)
+            return rowToEntry(clamped)
         }
         return null
     }
 
-    private fun getLatestPhotoMeta(offset: Int): Pair<String, String> {
-        if (!hasMediaReadPerm()) {
-            return "403 Forbidden" to """{"ok":false,"error":"Cần quyền ảnh"}"""
+    private fun getLatestMediaMeta(offset: Int): Pair<String, String> {
+        if (!hasAnyMediaReadPerm()) {
+            bringPermissionPrompt()
+            return "403 Forbidden" to """{"ok":false,"error":"Mở Bridge trên ĐT\ncấp quyền Ảnh/Video"}"""
         }
-        val entry = queryPhotoAtOffset(offset)
-            ?: return "404 Not Found" to """{"ok":false,"error":"Chưa có ảnh"}"""
+        val entry = queryMediaAtOffset(offset)
+            ?: return "404 Not Found" to """{"ok":false,"error":"Chưa có ảnh/video"}"""
         val safeName = entry.name.replace("\"", "")
-        return "200 OK" to """{"ok":true,"id":"${entry.id}","count":${entry.count},"offset":${entry.offset},"name":"$safeName"}"""
+        return "200 OK" to """{"ok":true,"id":"${entry.id}","mediaType":"${entry.mediaType}","count":${entry.count},"offset":${entry.offset},"name":"$safeName"}"""
     }
 
-    private fun renderLatestPhotoPng(offset: Int): ByteArray? {
-        val entry = queryPhotoAtOffset(offset) ?: return null
-        val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, entry.id)
+    private fun renderLatestMediaPng(offset: Int): ByteArray? {
+        val entry = queryMediaAtOffset(offset) ?: return null
+        val uri = mediaContentUri(entry.id, entry.mediaType)
+        var bmp: Bitmap? = null
 
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
-        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
-
-        var sample = 1
-        val maxDim = max(bounds.outWidth, bounds.outHeight)
-        while (maxDim / sample > 560) {
-            sample *= 2
-        }
-
-        val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sample }
-        var bmp = contentResolver.openInputStream(uri)?.use {
-            BitmapFactory.decodeStream(it, null, decodeOpts)
-        } ?: return null
-
-        var rotation = 0
-        try {
-            contentResolver.openInputStream(uri)?.use { exifStream ->
-                val exif = ExifInterface(exifStream)
-                rotation = when (exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)) {
-                    ExifInterface.ORIENTATION_ROTATE_90 -> 90
-                    ExifInterface.ORIENTATION_ROTATE_180 -> 180
-                    ExifInterface.ORIENTATION_ROTATE_270 -> 270
-                    else -> 0
+        if (entry.mediaType == "video") {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                try {
+                    bmp = contentResolver.loadThumbnail(uri, Size(280, 280), null)
+                } catch (_: Exception) {}
+            }
+            if (bmp == null && entry.path.isNotEmpty()) {
+                @Suppress("DEPRECATION")
+                bmp = ThumbnailUtils.createVideoThumbnail(entry.path, MediaStore.Images.Thumbnails.MINI_KIND)
+            }
+        } else {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+            if (bounds.outWidth > 0 && bounds.outHeight > 0) {
+                var sample = 1
+                val maxDim = max(bounds.outWidth, bounds.outHeight)
+                while (maxDim / sample > 560) {
+                    sample *= 2
+                }
+                val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sample }
+                bmp = contentResolver.openInputStream(uri)?.use {
+                    BitmapFactory.decodeStream(it, null, decodeOpts)
+                }
+                if (bmp != null) {
+                    var rotation = 0
+                    try {
+                        contentResolver.openInputStream(uri)?.use { exifStream ->
+                            val exif = ExifInterface(exifStream)
+                            rotation = when (exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)) {
+                                ExifInterface.ORIENTATION_ROTATE_90 -> 90
+                                ExifInterface.ORIENTATION_ROTATE_180 -> 180
+                                ExifInterface.ORIENTATION_ROTATE_270 -> 270
+                                else -> 0
+                            }
+                        }
+                    } catch (_: Exception) {}
+                    if (rotation != 0) {
+                        val mat = Matrix().apply { postRotate(rotation.toFloat()) }
+                        val rotated = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, mat, true)
+                        if (rotated !== bmp) bmp.recycle()
+                        bmp = rotated
+                    }
                 }
             }
-        } catch (_: Exception) {}
-
-        if (rotation != 0) {
-            val mat = Matrix().apply { postRotate(rotation.toFloat()) }
-            val rotated = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, mat, true)
-            if (rotated !== bmp) bmp.recycle()
-            bmp = rotated
         }
 
+        val src = bmp ?: return null
         val targetSize = 280
         val outBmp = Bitmap.createBitmap(targetSize, targetSize, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(outBmp)
         canvas.drawColor(Color.BLACK)
 
-        val scale = min(targetSize.toFloat() / bmp.width, targetSize.toFloat() / bmp.height)
-        val drawW = (bmp.width * scale).toInt().coerceAtLeast(1)
-        val drawH = (bmp.height * scale).toInt().coerceAtLeast(1)
+        val scale = min(targetSize.toFloat() / src.width, targetSize.toFloat() / src.height)
+        val drawW = (src.width * scale).toInt().coerceAtLeast(1)
+        val drawH = (src.height * scale).toInt().coerceAtLeast(1)
         val left = (targetSize - drawW) / 2
         val top = (targetSize - drawH) / 2
-        val dst = Rect(left, top, left + drawW, top + drawH)
-        canvas.drawBitmap(bmp, null, dst, null)
-        bmp.recycle()
+        canvas.drawBitmap(src, null, Rect(left, top, left + drawW, top + drawH), null)
+        src.recycle()
+
+        if (entry.mediaType == "video") {
+            val badgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(210, 225, 29, 72) }
+            val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.WHITE
+                textSize = 20f
+                isFakeBoldText = true
+                textAlign = Paint.Align.CENTER
+            }
+            canvas.drawRoundRect(RectF(176f, 12f, 268f, 44f), 14f, 14f, badgePaint)
+            canvas.drawText("VIDEO", 222f, 35f, textPaint)
+        }
 
         val baos = ByteArrayOutputStream()
         outBmp.compress(Bitmap.CompressFormat.PNG, 100, baos)
@@ -329,14 +431,33 @@ class RemoteAccessibilityService : AccessibilityService() {
         return baos.toByteArray()
     }
 
-    private fun deletePhotoSync(targetId: Long?): Pair<Boolean, String> {
-        val canDirect = hasMediaReadPerm() &&
+    private fun openMediaOnPhone(id: Long?, type: String) {
+        mainHandler.post {
+            val entry = if (id != null) queryMediaAtOffset(0, id) else queryMediaAtOffset(0)
+            if (entry != null) {
+                val uri = mediaContentUri(entry.id, entry.mediaType)
+                val mime = if (entry.mediaType == "video") "video/*" else "image/*"
+                try {
+                    val intent = Intent(Intent.ACTION_VIEW).apply {
+                        setDataAndType(uri, mime)
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    startActivity(intent)
+                    return@post
+                } catch (_: Exception) {}
+            }
+            openPhoneGalleryApp()
+        }
+    }
+
+    private fun deleteMediaSync(targetId: Long?, targetType: String?): Pair<Boolean, String> {
+        val canDirect = hasAnyMediaReadPerm() &&
             (Build.VERSION.SDK_INT < 30 || Environment.isExternalStorageManager())
 
         if (canDirect) {
-            val entry = queryPhotoAtOffset(0, targetId)
+            val entry = queryMediaAtOffset(0, targetId)
                 ?: return false to """{"ok":false,"error":"Không thấy ảnh"}"""
-            val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, entry.id)
+            val uri = mediaContentUri(entry.id, targetType ?: entry.mediaType)
             var deleted = false
             try {
                 if (contentResolver.delete(uri, null, null) > 0) {
@@ -360,11 +481,11 @@ class RemoteAccessibilityService : AccessibilityService() {
             }
         }
 
-        // UI fallback when MANAGE_EXTERNAL_STORAGE is not yet granted
         val ok = deleteViaUiSync()
         return if (ok) {
             true to """{"ok":true,"deleted":true,"mode":"ui"}"""
         } else {
+            bringPermissionPrompt()
             false to """{"ok":false,"error":"Cần quyền xoá"}"""
         }
     }
@@ -441,6 +562,43 @@ class RemoteAccessibilityService : AccessibilityService() {
                 try { lock.wait(rem) } catch (_: InterruptedException) { break }
             }
         }
+    }
+
+    private fun startHold2x() {
+        mainHandler.post {
+            if (holding2x) return@post
+            holding2x = true
+            val dm = resources.displayMetrics
+            val x = dm.widthPixels * 0.88f
+            val y = dm.heightPixels * 0.45f
+            val path = Path().apply { moveTo(x, y) }
+            val stroke = GestureDescription.StrokeDescription(path, 0, 220, true)
+            continueHold2x(stroke, path)
+        }
+    }
+
+    private fun continueHold2x(stroke: GestureDescription.StrokeDescription, path: Path) {
+        val gesture = GestureDescription.Builder().addStroke(stroke).build()
+        dispatchGesture(gesture, object : GestureResultCallback() {
+            override fun onCompleted(gestureDescription: GestureDescription?) {
+                if (holding2x) {
+                    val next = stroke.continueStroke(path, 0, 220, true)
+                    continueHold2x(next, path)
+                } else if (stroke.willContinue()) {
+                    val endStroke = stroke.continueStroke(path, 0, 20, false)
+                    val endGesture = GestureDescription.Builder().addStroke(endStroke).build()
+                    dispatchGesture(endGesture, null, null)
+                }
+            }
+
+            override fun onCancelled(gestureDescription: GestureDescription?) {
+                holding2x = false
+            }
+        }, mainHandler)
+    }
+
+    private fun stopHold2x() {
+        holding2x = false
     }
 
     private fun performPhoneBack() {
@@ -521,7 +679,7 @@ class RemoteAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun openCamera(videoMode: Boolean = false) {
+    private fun openCamera(videoMode: Boolean = false, forceIntent: Boolean = false) {
         mainHandler.post {
             val action = if (videoMode) {
                 MediaStore.INTENT_ACTION_VIDEO_CAMERA
@@ -529,7 +687,7 @@ class RemoteAccessibilityService : AccessibilityService() {
                 MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA
             }
             try {
-                if (!videoMode) {
+                if (!videoMode && !forceIntent) {
                     val launch = packageManager.getLaunchIntentForPackage("com.oplus.camera")
                     if (launch != null) {
                         launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
@@ -537,9 +695,14 @@ class RemoteAccessibilityService : AccessibilityService() {
                         return@post
                     }
                 }
+                val flags = if (forceIntent) {
+                    Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
+                } else {
+                    Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                }
                 val camIntent = Intent(action).apply {
                     setPackage("com.oplus.camera")
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                    addFlags(flags)
                 }
                 if (camIntent.resolveActivity(packageManager) != null) {
                     startActivity(camIntent)
@@ -549,7 +712,7 @@ class RemoteAccessibilityService : AccessibilityService() {
 
             try {
                 val fallback = Intent(action)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
                 startActivity(fallback)
             } catch (_: Exception) {}
         }
@@ -619,9 +782,8 @@ class RemoteAccessibilityService : AccessibilityService() {
         mainHandler.post {
             val root = rootInActiveWindow
             if (root != null && currentPkg.contains("camera", ignoreCase = true)) {
-                // If user is stuck inside camera's photo viewer, exit viewer cleanly via intent
                 if (findDeleteButton(root) != null) {
-                    openCamera(videoMode = video)
+                    openCamera(videoMode = video, forceIntent = true)
                     return@post
                 }
 
@@ -629,8 +791,11 @@ class RemoteAccessibilityService : AccessibilityService() {
                 val modeBandNodes = collectUsableNodes(root).filter { node ->
                     val r = Rect()
                     node.getBoundsInScreen(r)
-                    r.centerY() >= dm.heightPixels * 0.56f &&
-                        r.centerY() <= dm.heightPixels * 0.79f &&
+                    val inCornerDeck = r.centerY() > dm.heightPixels * 0.78f &&
+                        (r.centerX() < dm.widthPixels * 0.28f || r.centerX() > dm.widthPixels * 0.72f)
+                    !inCornerDeck &&
+                        r.centerY() >= dm.heightPixels * 0.50f &&
+                        r.centerY() <= dm.heightPixels * 0.82f &&
                         r.height() < 180
                 }
 
@@ -670,7 +835,7 @@ class RemoteAccessibilityService : AccessibilityService() {
                     return@post
                 }
             }
-            openCamera(videoMode = video)
+            openCamera(videoMode = video, forceIntent = true)
         }
     }
 

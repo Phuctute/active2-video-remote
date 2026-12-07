@@ -14,6 +14,7 @@ const LABELS = {
 }
 
 const TAP_DELAY_MS = 175
+const HOLD_DELAY_MS = 320
 const SWIPE_DEBOUNCE_MS = 280
 
 Page(
@@ -22,7 +23,9 @@ Page(
       downX: 0,
       downY: 0,
       moved: false,
+      holding2x: false,
       tapTimer: null,
+      holdTimer: null,
       clearTimer: null,
       lastSwipeTs: 0
     },
@@ -54,11 +57,25 @@ Page(
     build() {
       onGesture({ callback: this.gestureCallback })
 
+      const isVolZone = (x, y) => x >= 14 && x <= 98 && y >= 134 && y <= 332
+
       const bindTouch = (widget) => {
         widget.addEventListener(hmUI.event.CLICK_DOWN, (info) => {
           this.state.downX = info.x
           this.state.downY = info.y
           this.state.moved = false
+          this.clearHoldTimer()
+          if (!isVolZone(info.x, info.y)) {
+            this.state.holdTimer = setTimeout(() => {
+              this.state.holdTimer = null
+              if (!this.state.moved) {
+                this.clearTapTimer()
+                this.state.holding2x = true
+                this.setStatus('Tua x2 >>', 0xfacc15, false)
+                sendBridgeCmd(this, 'hold_start')
+              }
+            }, HOLD_DELAY_MS)
+          }
         })
 
         widget.addEventListener(hmUI.event.MOVE, (info) => {
@@ -67,16 +84,22 @@ Page(
             Math.abs(info.y - this.state.downY) > 16
           ) {
             this.state.moved = true
+            if (!this.state.holding2x) {
+              this.clearHoldTimer()
+            }
           }
         })
 
         widget.addEventListener(hmUI.event.CLICK_UP, (info) => {
-          if (
-            this.state.downX >= 14 &&
-            this.state.downX <= 98 &&
-            this.state.downY >= 134 &&
-            this.state.downY <= 332
-          ) {
+          this.clearHoldTimer()
+          if (this.state.holding2x) {
+            this.state.holding2x = false
+            this.setStatus('Tốc độ 1x', 0x94a3b8, true)
+            sendBridgeCmd(this, 'hold_end')
+            return
+          }
+
+          if (isVolZone(this.state.downX, this.state.downY)) {
             return
           }
 
@@ -139,13 +162,13 @@ Page(
       bindTouch(this.statusText)
 
       const hintText = hmUI.createWidget(hmUI.widget.TEXT, {
-        x: 100,
+        x: 96,
         y: 246,
-        w: 328,
+        w: 336,
         h: 26,
-        text: 'Vuốt ↑↓ · ← Back ĐT · Chạm 1/2',
+        text: 'Vuốt ↑↓ · ← Back · Giữ x2 · Chạm 1/2',
         color: 0x52525b,
-        text_size: 15,
+        text_size: 14,
         align_h: hmUI.align.CENTER_H
       })
       bindTouch(hintText)
@@ -200,6 +223,13 @@ Page(
       }
     },
 
+    clearHoldTimer() {
+      if (this.state.holdTimer) {
+        clearTimeout(this.state.holdTimer)
+        this.state.holdTimer = null
+      }
+    },
+
     handleTap() {
       if (this.state.tapTimer) {
         this.clearTapTimer()
@@ -229,7 +259,7 @@ Page(
       if (autoClear) {
         this.state.clearTimer = setTimeout(() => {
           this.state.clearTimer = null
-          if (this.statusText) {
+          if (this.statusText && !this.state.holding2x) {
             this.statusText.setProperty(hmUI.prop.MORE, { text: '', color: 0xf8fafc })
           }
         }, 900)
@@ -245,6 +275,11 @@ Page(
 
     onDestroy() {
       this.clearTapTimer()
+      this.clearHoldTimer()
+      if (this.state.holding2x) {
+        this.state.holding2x = false
+        sendBridgeCmd(this, 'hold_end')
+      }
       if (this.state.clearTimer) {
         clearTimeout(this.state.clearTimer)
         this.state.clearTimer = null

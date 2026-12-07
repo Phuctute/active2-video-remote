@@ -32,7 +32,7 @@ class MainActivity : Activity() {
         }
 
         val title = TextView(this).apply {
-            text = "VideoRemote Bridge"
+            text = "VideoRemote Bridge v1.5"
             textSize = 24f
             setTextColor(Color.parseColor("#38BDF8"))
             gravity = Gravity.CENTER
@@ -65,7 +65,7 @@ class MainActivity : Activity() {
         }
 
         val permBtn = Button(this).apply {
-            text = "2. Cấp quyền Đọc & Xoá ảnh"
+            text = "2. Cấp quyền Đọc & Xoá ảnh/video"
             setOnClickListener {
                 requestPhotoPermissions()
             }
@@ -78,6 +78,10 @@ class MainActivity : Activity() {
         root.addView(accBtn)
         root.addView(permBtn)
         setContentView(root)
+
+        if (!hasReadMediaPermission()) {
+            requestReadPermissionsOnly()
+        }
     }
 
     override fun onResume() {
@@ -92,7 +96,7 @@ class MainActivity : Activity() {
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         refreshStatus()
-        if (hasReadMediaPermission() && Build.VERSION.SDK_INT >= 30 && !Environment.isExternalStorageManager()) {
+        if (requestCode == 101 && hasReadMediaPermission() && Build.VERSION.SDK_INT >= 30 && !Environment.isExternalStorageManager()) {
             openAllFilesPermission()
         }
     }
@@ -110,15 +114,15 @@ class MainActivity : Activity() {
         val canManage = Build.VERSION.SDK_INT < 30 || Environment.isExternalStorageManager()
         when {
             canRead && canManage -> {
-                permView.text = "● Đã cấp quyền Xem & Xoá ảnh trên đồng hồ"
+                permView.text = "● Đã cấp đủ quyền Xem & Xoá ảnh/video"
                 permView.setTextColor(Color.parseColor("#4ADE80"))
             }
             canRead -> {
-                permView.text = "◐ Đã có quyền Xem ảnh (cấp All Files để Xoá nhanh)"
+                permView.text = "◐ Đã có quyền Xem (bấm nút 2 bật All Files để Xoá nhanh)"
                 permView.setTextColor(Color.parseColor("#FACC15"))
             }
             else -> {
-                permView.text = "○ Chưa cấp quyền Xem & Xoá ảnh"
+                permView.text = "○ Chưa cấp quyền Xem & Xoá ảnh/video"
                 permView.setTextColor(Color.parseColor("#F87171"))
             }
         }
@@ -126,23 +130,35 @@ class MainActivity : Activity() {
         lastView.text = "Lệnh gần nhất: ${RemoteAccessibilityService.lastAction}"
     }
 
-    private fun hasReadMediaPermission(): Boolean {
-        val perm = if (Build.VERSION.SDK_INT >= 33) {
-            Manifest.permission.READ_MEDIA_IMAGES
+    private fun requiredReadPermissions(): Array<String> {
+        return if (Build.VERSION.SDK_INT >= 33) {
+            arrayOf(Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VIDEO)
         } else {
-            Manifest.permission.READ_EXTERNAL_STORAGE
+            arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
         }
-        return checkSelfPermission(perm) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun hasReadMediaPermission(): Boolean {
+        return requiredReadPermissions().any {
+            checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED
+        }
+    }
+
+    private fun requestReadPermissionsOnly() {
+        val missing = requiredReadPermissions().filter {
+            checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED
+        }
+        if (missing.isNotEmpty()) {
+            requestPermissions(missing.toTypedArray(), 100)
+        }
     }
 
     private fun requestPhotoPermissions() {
-        if (!hasReadMediaPermission()) {
-            val perm = if (Build.VERSION.SDK_INT >= 33) {
-                Manifest.permission.READ_MEDIA_IMAGES
-            } else {
-                Manifest.permission.READ_EXTERNAL_STORAGE
-            }
-            requestPermissions(arrayOf(perm), 101)
+        val missing = requiredReadPermissions().filter {
+            checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED
+        }
+        if (missing.isNotEmpty()) {
+            requestPermissions(missing.toTypedArray(), 101)
             return
         }
         if (Build.VERSION.SDK_INT >= 30 && !Environment.isExternalStorageManager()) {

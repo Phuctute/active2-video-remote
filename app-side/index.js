@@ -63,7 +63,7 @@ AppSideService(
         })
         const meta = this.parseBody(metaResp && metaResp.body)
         if (!metaResp || metaResp.status >= 400 || meta.ok === false) {
-          return { ok: false, error: meta.error || 'Chưa có ảnh' }
+          return { ok: false, error: meta.error || 'Chưa có ảnh/video' }
         }
 
         const rawPath = 'data://latest_photo.png'
@@ -78,13 +78,14 @@ AppSideService(
         })
         const sendPath = (conv && conv.targetFilePath) || 'data://latest_photo_watch.png'
         this.sendFile(sendPath, {
-          type: 'photo',
+          type: meta.mediaType || 'photo',
           offset: meta.offset || 0,
-          photoId: meta.id || ''
+          mediaId: meta.id || ''
         })
         return {
           ok: true,
           id: meta.id || '',
+          mediaType: meta.mediaType || 'photo',
           count: meta.count || 0,
           offset: meta.offset || 0
         }
