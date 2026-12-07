@@ -5,8 +5,8 @@
     "appName": "VideoRemote",
     "appType": "app",
     "version": {
-      "code": 2,
-      "name": "1.1.0"
+      "code": 3,
+      "name": "1.2.0"
     },
     "icon": "icon.png",
     "vender": "active2-dev",
@@ -29,7 +29,8 @@
           "pages": [
             "page/index",
             "page/video",
-            "page/camera"
+            "page/camera",
+            "page/viewer"
           ]
         },
         "app-side": {

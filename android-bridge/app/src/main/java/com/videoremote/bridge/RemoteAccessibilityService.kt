@@ -1,12 +1,25 @@
 package com.videoremote.bridge
 
+import android.Manifest
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.content.ContentUris
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Matrix
 import android.graphics.Path
 import android.graphics.Rect
 import android.media.AudioManager
+import android.media.ExifInterface
+import android.media.MediaScannerConnection
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
@@ -14,12 +27,16 @@ import android.view.KeyEvent
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import java.io.BufferedReader
+import java.io.ByteArrayOutputStream
+import java.io.File
 import java.io.InputStreamReader
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.Executors
+import kotlin.math.max
+import kotlin.math.min
 
 class RemoteAccessibilityService : AccessibilityService() {
 
@@ -83,17 +100,59 @@ class RemoteAccessibilityService : AccessibilityService() {
         }
     }
 
+    private fun parseQuery(rawQuery: String?): Map<String, String> {
+        if (rawQuery.isNullOrEmpty()) return emptyMap()
+        val map = HashMap<String, String>()
+        for (pair in rawQuery.split("&")) {
+            val idx = pair.indexOf("=")
+            if (idx > 0) {
+                map[pair.substring(0, idx)] = Uri.decode(pair.substring(idx + 1))
+            }
+        }
+        return map
+    }
+
     private fun handleClient(socket: Socket) {
         try {
             socket.tcpNoDelay = true
-            socket.soTimeout = 1500
+            socket.soTimeout = 4000
             val reader = BufferedReader(InputStreamReader(socket.getInputStream()))
             val reqLine = reader.readLine() ?: ""
             while (true) {
                 val line = reader.readLine()
                 if (line.isNullOrEmpty()) break
             }
-            val path = reqLine.split(" ").getOrNull(1)?.substringBefore("?") ?: "/"
+            val rawTarget = reqLine.split(" ").getOrNull(1) ?: "/"
+            val path = rawTarget.substringBefore("?")
+            val query = parseQuery(rawTarget.substringAfter("?", ""))
+
+            if (path == "/cam_latest_photo") {
+                val offset = query["offset"]?.toIntOrNull() ?: 0
+                val pngBytes = renderLatestPhotoPng(offset)
+                if (pngBytes != null) {
+                    writeBytesResponse(socket, "200 OK", "image/png", pngBytes)
+                } else {
+                    val err = """{"ok":false,"error":"Không đọc được ảnh"}"""
+                    writeBytesResponse(socket, "404 Not Found", "application/json", err.toByteArray())
+                }
+                return
+            }
+
+            if (path == "/cam_latest_meta") {
+                val offset = query["offset"]?.toIntOrNull() ?: 0
+                val (code, body) = getLatestPhotoMeta(offset)
+                writeBytesResponse(socket, code, "application/json", body.toByteArray())
+                return
+            }
+
+            if (path == "/cam_delete") {
+                lastAction = "cam_delete"
+                val id = query["id"]?.toLongOrNull()
+                val (ok, body) = deletePhotoSync(id)
+                val code = if (ok) "200 OK" else "400 Bad Request"
+                writeBytesResponse(socket, code, "application/json", body.toByteArray())
+                return
+            }
 
             val ok = when (path) {
                 "/next" -> { performSwipe(up = true); true }
@@ -103,7 +162,7 @@ class RemoteAccessibilityService : AccessibilityService() {
                 "/pause" -> { performPause(); true }
                 "/vol_up" -> { adjustVolume(AudioManager.ADJUST_RAISE); true }
                 "/vol_down" -> { adjustVolume(AudioManager.ADJUST_LOWER); true }
-                "/cam_open" -> { openCamera(); true }
+                "/cam_open" -> { openCamera(videoMode = false); true }
                 "/cam_shutter" -> { triggerCameraShutter(); true }
                 "/cam_flip" -> { triggerCameraFlip(); true }
                 "/cam_photo" -> { switchCameraMode(video = false); true }
@@ -111,7 +170,6 @@ class RemoteAccessibilityService : AccessibilityService() {
                 "/cam_zoom_in" -> { pinchZoom(zoomIn = true); true }
                 "/cam_zoom_out" -> { pinchZoom(zoomIn = false); true }
                 "/cam_gallery" -> { openCapturedGallery(); true }
-                "/cam_delete" -> { deleteCapturedMedia(); true }
                 "/status", "/" -> true
                 else -> false
             }
@@ -126,19 +184,262 @@ class RemoteAccessibilityService : AccessibilityService() {
                 """{"ok":false,"error":"Unknown route"}"""
             }
             val code = if (ok) "200 OK" else "404 Not Found"
-            val resp = "HTTP/1.1 $code\r\n" +
-                "Content-Type: application/json\r\n" +
-                "Access-Control-Allow-Origin: *\r\n" +
-                "Content-Length: ${body.toByteArray().size}\r\n" +
-                "Connection: close\r\n\r\n$body"
-
-            socket.getOutputStream().write(resp.toByteArray())
-            socket.getOutputStream().flush()
+            writeBytesResponse(socket, code, "application/json", body.toByteArray())
         } catch (_: Exception) {
         } finally {
             try {
                 socket.close()
             } catch (_: Exception) {}
+        }
+    }
+
+    private fun writeBytesResponse(socket: Socket, code: String, contentType: String, payload: ByteArray) {
+        val header = ("HTTP/1.1 $code\r\n" +
+            "Content-Type: $contentType\r\n" +
+            "Access-Control-Allow-Origin: *\r\n" +
+            "Content-Length: ${payload.size}\r\n" +
+            "Connection: close\r\n\r\n").toByteArray()
+        val out = socket.getOutputStream()
+        out.write(header)
+        out.write(payload)
+        out.flush()
+    }
+
+    private fun hasMediaReadPerm(): Boolean {
+        val perm = if (Build.VERSION.SDK_INT >= 33) {
+            Manifest.permission.READ_MEDIA_IMAGES
+        } else {
+            Manifest.permission.READ_EXTERNAL_STORAGE
+        }
+        return checkSelfPermission(perm) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private data class PhotoEntry(val id: Long, val name: String, val path: String, val count: Int, val offset: Int)
+
+    private fun queryPhotoAtOffset(offset: Int, targetId: Long? = null): PhotoEntry? {
+        if (!hasMediaReadPerm()) return null
+        val projection = arrayOf(
+            MediaStore.Images.Media._ID,
+            MediaStore.Images.Media.DISPLAY_NAME,
+            MediaStore.Images.Media.DATA
+        )
+        val sortOrder = "${MediaStore.Images.Media.DATE_ADDED} DESC, ${MediaStore.Images.Media._ID} DESC"
+        contentResolver.query(
+            MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+            projection,
+            null,
+            null,
+            sortOrder
+        )?.use { cursor ->
+            val count = cursor.count
+            if (count == 0) return null
+            val idCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
+            val nameCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DISPLAY_NAME)
+            val dataCol = cursor.getColumnIndex(MediaStore.Images.Media.DATA)
+
+            if (targetId != null) {
+                var idx = 0
+                while (cursor.moveToNext()) {
+                    if (cursor.getLong(idCol) == targetId) {
+                        val name = cursor.getString(nameCol) ?: ""
+                        val path = if (dataCol >= 0) (cursor.getString(dataCol) ?: "") else ""
+                        return PhotoEntry(targetId, name, path, count, idx)
+                    }
+                    idx++
+                }
+                return null
+            }
+
+            val clamped = max(0, min(offset, count - 1))
+            if (!cursor.moveToPosition(clamped)) return null
+            val id = cursor.getLong(idCol)
+            val name = cursor.getString(nameCol) ?: ""
+            val path = if (dataCol >= 0) (cursor.getString(dataCol) ?: "") else ""
+            return PhotoEntry(id, name, path, count, clamped)
+        }
+        return null
+    }
+
+    private fun getLatestPhotoMeta(offset: Int): Pair<String, String> {
+        if (!hasMediaReadPerm()) {
+            return "403 Forbidden" to """{"ok":false,"error":"Cần quyền ảnh"}"""
+        }
+        val entry = queryPhotoAtOffset(offset)
+            ?: return "404 Not Found" to """{"ok":false,"error":"Chưa có ảnh"}"""
+        val safeName = entry.name.replace("\"", "")
+        return "200 OK" to """{"ok":true,"id":"${entry.id}","count":${entry.count},"offset":${entry.offset},"name":"$safeName"}"""
+    }
+
+    private fun renderLatestPhotoPng(offset: Int): ByteArray? {
+        val entry = queryPhotoAtOffset(offset) ?: return null
+        val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, entry.id)
+
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+
+        var sample = 1
+        val maxDim = max(bounds.outWidth, bounds.outHeight)
+        while (maxDim / sample > 560) {
+            sample *= 2
+        }
+
+        val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sample }
+        var bmp = contentResolver.openInputStream(uri)?.use {
+            BitmapFactory.decodeStream(it, null, decodeOpts)
+        } ?: return null
+
+        var rotation = 0
+        try {
+            contentResolver.openInputStream(uri)?.use { exifStream ->
+                val exif = ExifInterface(exifStream)
+                rotation = when (exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)) {
+                    ExifInterface.ORIENTATION_ROTATE_90 -> 90
+                    ExifInterface.ORIENTATION_ROTATE_180 -> 180
+                    ExifInterface.ORIENTATION_ROTATE_270 -> 270
+                    else -> 0
+                }
+            }
+        } catch (_: Exception) {}
+
+        if (rotation != 0) {
+            val mat = Matrix().apply { postRotate(rotation.toFloat()) }
+            val rotated = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, mat, true)
+            if (rotated !== bmp) bmp.recycle()
+            bmp = rotated
+        }
+
+        val targetSize = 280
+        val outBmp = Bitmap.createBitmap(targetSize, targetSize, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(outBmp)
+        canvas.drawColor(Color.BLACK)
+
+        val scale = min(targetSize.toFloat() / bmp.width, targetSize.toFloat() / bmp.height)
+        val drawW = (bmp.width * scale).toInt().coerceAtLeast(1)
+        val drawH = (bmp.height * scale).toInt().coerceAtLeast(1)
+        val left = (targetSize - drawW) / 2
+        val top = (targetSize - drawH) / 2
+        val dst = Rect(left, top, left + drawW, top + drawH)
+        canvas.drawBitmap(bmp, null, dst, null)
+        bmp.recycle()
+
+        val baos = ByteArrayOutputStream()
+        outBmp.compress(Bitmap.CompressFormat.PNG, 100, baos)
+        outBmp.recycle()
+        return baos.toByteArray()
+    }
+
+    private fun deletePhotoSync(targetId: Long?): Pair<Boolean, String> {
+        val canDirect = hasMediaReadPerm() &&
+            (Build.VERSION.SDK_INT < 30 || Environment.isExternalStorageManager())
+
+        if (canDirect) {
+            val entry = queryPhotoAtOffset(0, targetId)
+                ?: return false to """{"ok":false,"error":"Không thấy ảnh"}"""
+            val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, entry.id)
+            var deleted = false
+            try {
+                if (contentResolver.delete(uri, null, null) > 0) {
+                    deleted = true
+                }
+            } catch (_: Exception) {}
+
+            if (!deleted && entry.path.isNotEmpty()) {
+                try {
+                    val f = File(entry.path)
+                    if (f.exists() && f.delete()) {
+                        deleted = true
+                        MediaScannerConnection.scanFile(this, arrayOf(entry.path), null, null)
+                    }
+                } catch (_: Exception) {}
+            }
+            return if (deleted) {
+                true to """{"ok":true,"deleted":true,"mode":"direct"}"""
+            } else {
+                false to """{"ok":false,"error":"Xoá thất bại"}"""
+            }
+        }
+
+        // UI fallback when MANAGE_EXTERNAL_STORAGE is not yet granted
+        val ok = deleteViaUiSync()
+        return if (ok) {
+            true to """{"ok":true,"deleted":true,"mode":"ui"}"""
+        } else {
+            false to """{"ok":false,"error":"Cần quyền xoá"}"""
+        }
+    }
+
+    private fun deleteViaUiSync(): Boolean {
+        var alreadyInViewer = false
+        var clickedDelete = false
+        runOnMainSync {
+            val root = rootInActiveWindow
+            val delNode = if (root != null) findDeleteButton(root) else null
+            if (delNode != null) {
+                alreadyInViewer = true
+                clickedDelete = clickNodeOrTap(delNode)
+            } else if (currentPkg.contains("camera", ignoreCase = true)) {
+                openGalleryOnCurrentScreen()
+            }
+        }
+
+        if (!clickedDelete && currentPkg.contains("camera", ignoreCase = true)) {
+            for (attempt in 0 until 4) {
+                try { Thread.sleep(500) } catch (_: InterruptedException) {}
+                runOnMainSync {
+                    val root = rootInActiveWindow
+                    val delNode = if (root != null) findDeleteButton(root) else null
+                    if (delNode != null) {
+                        clickedDelete = clickNodeOrTap(delNode)
+                    }
+                }
+                if (clickedDelete) break
+            }
+        }
+
+        if (!clickedDelete) return false
+
+        var confirmed = false
+        for (attempt in 0 until 3) {
+            try { Thread.sleep(450) } catch (_: InterruptedException) {}
+            runOnMainSync {
+                val root = rootInActiveWindow
+                if (root != null) {
+                    confirmed = confirmDeleteDialog(root)
+                }
+            }
+            if (confirmed) break
+        }
+
+        if (confirmed && !alreadyInViewer) {
+            try { Thread.sleep(450) } catch (_: InterruptedException) {}
+            runOnMainSync {
+                performGlobalAction(GLOBAL_ACTION_BACK)
+            }
+        }
+        return confirmed
+    }
+
+    private fun runOnMainSync(action: () -> Unit) {
+        val lock = Object()
+        var done = false
+        mainHandler.post {
+            try {
+                action()
+            } finally {
+                synchronized(lock) {
+                    done = true
+                    lock.notifyAll()
+                }
+            }
+        }
+        synchronized(lock) {
+            val deadline = System.currentTimeMillis() + 1200
+            while (!done) {
+                val rem = deadline - System.currentTimeMillis()
+                if (rem <= 0) break
+                try { lock.wait(rem) } catch (_: InterruptedException) { break }
+            }
         }
     }
 
@@ -318,33 +619,50 @@ class RemoteAccessibilityService : AccessibilityService() {
         mainHandler.post {
             val root = rootInActiveWindow
             if (root != null && currentPkg.contains("camera", ignoreCase = true)) {
+                // If user is stuck inside camera's photo viewer, exit viewer cleanly via intent
+                if (findDeleteButton(root) != null) {
+                    openCamera(videoMode = video)
+                    return@post
+                }
+
                 val dm = resources.displayMetrics
-                val lowerNodes = collectUsableNodes(root).filter { node ->
+                val modeBandNodes = collectUsableNodes(root).filter { node ->
                     val r = Rect()
                     node.getBoundsInScreen(r)
-                    r.centerY() >= dm.heightPixels * 0.45f
+                    r.centerY() >= dm.heightPixels * 0.56f &&
+                        r.centerY() <= dm.heightPixels * 0.79f &&
+                        r.height() < 180
                 }
 
                 val exactTargets = if (video) {
                     listOf("video", "quay video", "quay phim")
                 } else {
-                    listOf("ảnh", "chụp ảnh", "photo", "camera")
+                    listOf("ảnh", "chụp ảnh", "photo")
                 }
-                val banned = listOf("4k", "1080", "720", "fps", "hdr", "dừng", "tạm dừng", "pause", "stop", "xem", "thư viện", "gallery", "cài đặt", "setting", "chuyển đổi", "switch", "live")
+                val banned = listOf(
+                    "thumb", "gallery", "review", "album", "thư viện", "thu nhỏ",
+                    "xem", "xóa", "xoá", "delete", "share", "chia sẻ",
+                    "shutter", "flip", "switch", "chuyển đổi",
+                    "4k", "1080", "720", "fps", "hdr", "dừng", "tạm dừng", "pause", "stop",
+                    "cài đặt", "setting", "live", "macro"
+                )
 
-                val matched = lowerNodes.firstOrNull { node ->
+                val matched = modeBandNodes.firstOrNull { node ->
+                    val id = (node.viewIdResourceName ?: "").lowercase()
                     val txt = (node.text?.toString() ?: "").trim().lowercase()
                     val desc = (node.contentDescription?.toString() ?: "").trim().lowercase()
+                    if (banned.any { id.contains(it) || txt.contains(it) || desc.contains(it) }) return@firstOrNull false
                     exactTargets.any { txt == it || desc == it }
-                } ?: lowerNodes.firstOrNull { node ->
+                } ?: modeBandNodes.firstOrNull { node ->
+                    val id = (node.viewIdResourceName ?: "").lowercase()
                     val txt = (node.text?.toString() ?: "").trim().lowercase()
                     val desc = (node.contentDescription?.toString() ?: "").trim().lowercase()
-                    val combined = "$txt $desc"
+                    val combined = "$id $txt $desc"
                     if (banned.any { combined.contains(it) }) return@firstOrNull false
                     if (video) {
-                        combined.contains("quay video") || combined.contains("quay phim") || combined.contains("video")
+                        txt.contains("quay video") || desc.contains("quay video") || txt.contains("video") || desc.contains("chế độ video")
                     } else {
-                        combined.contains("chụp ảnh") || combined.contains("photo") || txt == "ảnh" || desc.contains("chế độ ảnh")
+                        txt.contains("chụp ảnh") || desc.contains("chụp ảnh") || desc.contains("chế độ ảnh") || txt == "ảnh" || txt == "photo"
                     }
                 }
 
@@ -352,7 +670,6 @@ class RemoteAccessibilityService : AccessibilityService() {
                     return@post
                 }
             }
-            // Fallback: launch camera intent directly into Video or Photo mode
             openCamera(videoMode = video)
         }
     }
@@ -408,49 +725,6 @@ class RemoteAccessibilityService : AccessibilityService() {
         } catch (_: Exception) {}
     }
 
-    private fun deleteCapturedMedia() {
-        ioPool.execute {
-            var triggeredDelete = false
-            val lock = Object()
-            mainHandler.post {
-                val root = rootInActiveWindow
-                val delNode = if (root != null) findDeleteButton(root) else null
-                if (delNode != null) {
-                    triggeredDelete = clickNodeOrTap(delNode)
-                } else if (currentPkg.contains("camera", ignoreCase = true)) {
-                    openGalleryOnCurrentScreen()
-                }
-                synchronized(lock) { lock.notifyAll() }
-            }
-            synchronized(lock) {
-                try { lock.wait(800) } catch (_: InterruptedException) {}
-            }
-
-            if (!triggeredDelete) {
-                try { Thread.sleep(750) } catch (_: InterruptedException) {}
-                mainHandler.post {
-                    val root = rootInActiveWindow
-                    val delNode = if (root != null) findDeleteButton(root) else null
-                    if (delNode != null) {
-                        triggeredDelete = clickNodeOrTap(delNode)
-                    }
-                    synchronized(lock) { lock.notifyAll() }
-                }
-                synchronized(lock) {
-                    try { lock.wait(800) } catch (_: InterruptedException) {}
-                }
-            }
-
-            if (triggeredDelete) {
-                try { Thread.sleep(550) } catch (_: InterruptedException) {}
-                mainHandler.post {
-                    val root = rootInActiveWindow ?: return@post
-                    confirmDeleteDialog(root)
-                }
-            }
-        }
-    }
-
     private fun findDeleteButton(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
         val nodes = collectUsableNodes(root)
         val banned = listOf("đã xóa", "đã xoá", "recently deleted", "thùng rác của tôi")
@@ -470,7 +744,7 @@ class RemoteAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun confirmDeleteDialog(root: AccessibilityNodeInfo) {
+    private fun confirmDeleteDialog(root: AccessibilityNodeInfo): Boolean {
         val dm = resources.displayMetrics
         val nodes = collectUsableNodes(root)
         val confirms = listOf(
@@ -489,13 +763,14 @@ class RemoteAccessibilityService : AccessibilityService() {
             node.getBoundsInScreen(r)
             (if (node.isClickable) 10000 else 0) + r.centerY()
         }
-        if (candidate != null && candidate.let {
-                val r = Rect()
-                it.getBoundsInScreen(r)
-                r.centerY() >= dm.heightPixels * 0.45f
-            }) {
-            clickNodeOrTap(candidate)
+        if (candidate != null) {
+            val r = Rect()
+            candidate.getBoundsInScreen(r)
+            if (r.centerY() >= dm.heightPixels * 0.45f) {
+                return clickNodeOrTap(candidate)
+            }
         }
+        return false
     }
 
     private fun pinchZoom(zoomIn: Boolean) {
@@ -503,8 +778,8 @@ class RemoteAccessibilityService : AccessibilityService() {
             val dm = resources.displayMetrics
             val cx = dm.widthPixels * 0.5f
             val cy = dm.heightPixels * 0.42f
-            val near = dm.widthPixels * 0.06f
-            val far = dm.widthPixels * 0.40f
+            val near = dm.widthPixels * 0.08f
+            val far = dm.widthPixels * 0.25f
 
             val dStart = if (zoomIn) near else far
             val dEnd = if (zoomIn) far else near
@@ -518,8 +793,8 @@ class RemoteAccessibilityService : AccessibilityService() {
                 lineTo(cx + dEnd, cy)
             }
             val gesture = GestureDescription.Builder()
-                .addStroke(GestureDescription.StrokeDescription(p1, 0, 340))
-                .addStroke(GestureDescription.StrokeDescription(p2, 0, 340))
+                .addStroke(GestureDescription.StrokeDescription(p1, 0, 190))
+                .addStroke(GestureDescription.StrokeDescription(p2, 0, 190))
                 .build()
             dispatchGesture(gesture, null, null)
         }

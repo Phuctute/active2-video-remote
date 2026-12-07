@@ -1,8 +1,11 @@
 import * as hmUI from '@zos/ui'
 import { BasePage } from '@zeppos/zml/base-page'
+import { push } from '@zos/router'
 import { sendBridgeCmd } from '../utils/bridge'
 
 const TIMER_STEPS = [0, 3, 5, 10]
+const ZOOM_STEP_PX = 26
+const ZOOM_THROTTLE_MS = 170
 
 Page(
   BasePage({
@@ -11,7 +14,11 @@ Page(
       recording: false,
       timerIdx: 0,
       countdownTimer: null,
-      clearTimer: null
+      clearTimer: null,
+      zoomStartY: 0,
+      zoomLastY: 0,
+      zoomDragged: false,
+      lastZoomTs: 0
     },
 
     onCall(req) {
@@ -29,18 +36,54 @@ Page(
         color: 0x000000
       })
 
-      // Outer curved bezel ring (8 large arc buttons hugging the 466x466 round edge)
+      // Top curved mode buttons
       this.photoBtn = this.makeArcBtn(94, 5, 136, 109, 'arc_photo_on.png', () => this.setMode('photo'))
       this.videoBtn = this.makeArcBtn(236, 5, 136, 109, 'arc_video_off.png', () => this.setMode('video'))
 
-      this.makeArcBtn(5, 94, 109, 136, 'arc_zoom_in.png', () => this.runCmd('cam_zoom_in', 'Zoom +'))
-      this.makeArcBtn(5, 236, 109, 136, 'arc_zoom_out.png', () => this.runCmd('cam_zoom_out', 'Zoom −'))
+      // Left continuous curved Zoom slider (slide up/down or tap top/bottom)
+      const zoomSlider = hmUI.createWidget(hmUI.widget.IMG, {
+        x: 5,
+        y: 94,
+        w: 109,
+        h: 278,
+        src: 'arc_zoom_slider.png'
+      })
+      zoomSlider.addEventListener(hmUI.event.CLICK_DOWN, (info) => {
+        this.state.zoomStartY = info.y
+        this.state.zoomLastY = info.y
+        this.state.zoomDragged = false
+      })
+      zoomSlider.addEventListener(hmUI.event.MOVE, (info) => {
+        if (Math.abs(info.y - this.state.zoomStartY) > 12) {
+          this.state.zoomDragged = true
+        }
+        const dy = info.y - this.state.zoomLastY
+        if (Math.abs(dy) >= ZOOM_STEP_PX) {
+          const now = Date.now()
+          if (now - this.state.lastZoomTs >= ZOOM_THROTTLE_MS) {
+            this.state.lastZoomTs = now
+            this.state.zoomLastY = info.y
+            this.runCmd(dy < 0 ? 'cam_zoom_in' : 'cam_zoom_out', dy < 0 ? 'Zoom +' : 'Zoom −')
+          }
+        }
+      })
+      zoomSlider.addEventListener(hmUI.event.CLICK_UP, (info) => {
+        if (!this.state.zoomDragged) {
+          this.runCmd(info.y < 233 ? 'cam_zoom_in' : 'cam_zoom_out', info.y < 233 ? 'Zoom +' : 'Zoom −')
+        }
+      })
 
+      // Right curved buttons
       this.makeArcBtn(352, 94, 109, 136, 'arc_flip.png', () => this.runCmd('cam_flip', 'Đổi camera'))
       this.makeArcBtn(352, 236, 109, 136, 'arc_open.png', () => this.runCmd('cam_open', 'Đang mở Cam'))
 
-      this.makeArcBtn(94, 352, 136, 109, 'arc_gallery.png', () => this.runCmd('cam_gallery', 'Đang mở ảnh'))
-      this.makeArcBtn(236, 352, 136, 109, 'arc_delete.png', () => this.runCmd('cam_delete', 'Đang xoá ảnh'))
+      // Bottom curved buttons: View on Watch & Delete latest photo
+      this.makeArcBtn(94, 352, 136, 109, 'arc_gallery.png', () => {
+        try {
+          push({ url: 'page/viewer' })
+        } catch (e) {}
+      })
+      this.makeArcBtn(236, 352, 136, 109, 'arc_delete.png', () => this.deleteLatest())
 
       // Center status text above shutter
       this.statusText = hmUI.createWidget(hmUI.widget.TEXT, {
@@ -121,6 +164,20 @@ Page(
       })
       label.addEventListener(hmUI.event.CLICK_UP, onTap)
       return { rect, label }
+    },
+
+    async deleteLatest() {
+      this.setStatus('Đang xoá...', 0xfacc15, false)
+      try {
+        const res = await this.request({ method: 'CMD', params: { action: 'cam_delete' } })
+        if (res && res.ok) {
+          this.setStatus('Đã xoá ảnh', 0x4ade80, true)
+        } else {
+          this.setStatus((res && res.error) || 'Cần quyền xoá', 0xf87171, true)
+        }
+      } catch (e) {
+        this.setStatus('Lỗi Bridge', 0xf87171, true)
+      }
     },
 
     setMode(mode) {
