@@ -306,7 +306,17 @@ class RemoteAccessibilityService : AccessibilityService() {
         if (hasVideoReadPerm()) types.add(MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO)
         if (types.isEmpty()) return null
 
-        val selection = "${MediaStore.Files.FileColumns.MEDIA_TYPE} IN (${types.joinToString(",")})"
+        val typeFilter = "${MediaStore.Files.FileColumns.MEDIA_TYPE} IN (${types.joinToString(",")})"
+        val selection = if (targetId == null) {
+            val pathFilter = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                "(${MediaStore.Files.FileColumns.RELATIVE_PATH} LIKE 'DCIM/Camera%' OR ${MediaStore.Files.FileColumns.DATA} LIKE '%/DCIM/Camera/%')"
+            } else {
+                "${MediaStore.Files.FileColumns.DATA} LIKE '%/DCIM/Camera/%'"
+            }
+            "$typeFilter AND $pathFilter"
+        } else {
+            typeFilter
+        }
         val projection = arrayOf(
             MediaStore.Files.FileColumns._ID,
             MediaStore.Files.FileColumns.MEDIA_TYPE,
@@ -361,7 +371,7 @@ class RemoteAccessibilityService : AccessibilityService() {
             return "403 Forbidden" to """{"ok":false,"error":"Mở Bridge trên ĐT\ncấp quyền Ảnh/Video"}"""
         }
         val entry = queryMediaAtOffset(offset)
-            ?: return "404 Not Found" to """{"ok":false,"error":"Chưa có ảnh/video"}"""
+            ?: return "404 Not Found" to """{"ok":false,"error":"Chưa có ảnh/video\ntrong Camera"}"""
         val safeName = entry.name.replace("\"", "")
         return "200 OK" to """{"ok":true,"id":"${entry.id}","mediaType":"${entry.mediaType}","count":${entry.count},"offset":${entry.offset},"name":"$safeName"}"""
     }

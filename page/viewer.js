@@ -27,17 +27,11 @@ Page(
       downX: 0,
       sliding: false,
       slideStartX: 0,
-      sliderThumbX: THUMB_MAX_X
+      sliderThumbX: THUMB_MAX_X,
+      transferTimer: null
     },
 
     onInit() {
-      try {
-        const gd = getApp()._options.globalData
-        if (gd && gd._inboxNeedsReinit && gd.fileTransferLib) {
-          gd.fileTransferLib.init()
-          gd._inboxNeedsReinit = false
-        }
-      } catch (e) {}
       this.state.offset = 0
       this.state.total = 0
       this.state.mediaId = ''
@@ -52,6 +46,7 @@ Page(
       this.state.downX = 0
       this.state.slideStartX = 0
       this.state.sliderThumbX = THUMB_MAX_X
+      this.state.transferTimer = null
     },
 
     build() {
@@ -146,19 +141,49 @@ Page(
       bindMediaTouch(this.emptyText)
 
       this.deleteOverlayWidgets = []
+      try {
+        const gd = getApp()._options.globalData
+        if (gd) {
+          gd.onViewerFile = (f) => this.handleIncomingFile(f)
+          if (gd.fileTransferLib && typeof gd.fileTransferLib.getFile === 'function') {
+            const pending = gd.fileTransferLib.getFile()
+            if (pending) this.handleIncomingFile(pending)
+          }
+        }
+      } catch (e) {}
       this.loadMedia(0)
     },
 
     onDestroy() {
       try {
         const gd = getApp()._options.globalData
-        if (gd) gd._inboxNeedsReinit = true
+        if (gd) gd.onViewerFile = null
       } catch (e) {}
+      this.clearTransferTimer()
       this.hideDeleteConfirm()
       if (this.state.lastFilePath) {
         this.removeWatchFile(this.state.lastFilePath)
         this.state.lastFilePath = ''
       }
+    },
+
+    clearTransferTimer() {
+      if (this.state.transferTimer) {
+        try {
+          clearTimeout(this.state.transferTimer)
+        } catch (e) {}
+        this.state.transferTimer = null
+      }
+    },
+
+    startTransferTimer(reqId) {
+      this.clearTransferTimer()
+      this.state.transferTimer = setTimeout(() => {
+        this.state.transferTimer = null
+        if (reqId !== this.state.activeReqId) return
+        this.state.loading = false
+        this.setHeader('Hết giờ tải, chạm thử lại', 0xf87171)
+      }, 12000)
     },
 
     makeArcBtn(x, y, w, h, src, onTap) {
@@ -449,7 +474,7 @@ Page(
       } catch (e) {}
     },
 
-    onReceivedFile(fileObj) {
+    handleIncomingFile(fileObj) {
       if (!fileObj) return
       const params = fileObj.params || {}
       const fileReqId = params.reqId !== undefined ? Number(params.reqId) : null
@@ -460,6 +485,7 @@ Page(
           this.removeWatchFile(fileObj.filePath)
           return
         }
+        this.clearTransferTimer()
         if (!this.photoImg) return
         const prevPath = this.state.lastFilePath
         this.photoImg.setProperty(hmUI.prop.SRC, fileObj.filePath)
@@ -486,6 +512,8 @@ Page(
           applyFile()
         } else if (st === 'error' || st === 'canceled') {
           if (fileReqId === null || fileReqId === this.state.activeReqId) {
+            this.clearTransferTimer()
+            this.state.loading = false
             this.setHeader('Lỗi truyền ảnh', 0xf87171)
           }
         }
@@ -510,6 +538,7 @@ Page(
       const reqId = ++this.state.activeReqId
       this.state.loading = true
       this.state.offset = offset
+      this.startTransferTimer(reqId)
       this.setHeader('Đang tải...', 0x38bdf8)
       if (this.emptyText && !this.state.lastFilePath) {
         this.emptyText.setProperty(hmUI.prop.MORE, { text: 'Đang tải...' })
@@ -536,6 +565,7 @@ Page(
         } else if (res && res.stale) {
           return
         } else {
+          this.clearTransferTimer()
           const msg = (res && res.error) || 'Chưa có ảnh/video'
           this.setHeader('Chưa mở quyền', 0xf87171)
           if (this.emptyText) {
@@ -544,6 +574,7 @@ Page(
         }
       } catch (e) {
         if (reqId === this.state.activeReqId) {
+          this.clearTransferTimer()
           this.setHeader('Lỗi Bridge', 0xf87171)
           if (this.emptyText) {
             this.emptyText.setProperty(hmUI.prop.MORE, { text: 'Kiểm tra app Bridge\ntrên điện thoại' })

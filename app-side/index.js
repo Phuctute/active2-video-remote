@@ -7,6 +7,7 @@ AppSideService(
     onInit() {
       this.latestReqId = 0
       this._reqToken = 0
+      this._activeOutFile = null
     },
 
     getBaseUrl() {
@@ -98,7 +99,12 @@ AppSideService(
         }
         if (token !== this._reqToken) return { ok: false, stale: true }
         const sendPath = (conv && conv.targetFilePath) || targetPath
-        this.sendFile(sendPath, {
+        if (this._activeOutFile && typeof this._activeOutFile.cancel === 'function') {
+          try {
+            this._activeOutFile.cancel()
+          } catch (e) {}
+        }
+        this._activeOutFile = this.sendFile(sendPath, {
           reqId: String(reqId),
           type: String(meta.mediaType || 'photo'),
           offset: String(meta.offset || 0),
