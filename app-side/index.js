@@ -72,18 +72,30 @@ AppSideService(
           return { ok: false, error: meta.error || 'Chưa có ảnh/video' }
         }
 
-        const rawPath = `data://raw_${reqId}_${token}.png`
-        const dl = await this.downloadToFile(
-          `${base}/cam_latest_photo?offset=${meta.offset || 0}&t=${Date.now()}`,
-          rawPath
-        )
+        const rawPath = 'data://raw_dl.png'
+        let dl
+        try {
+          dl = await this.downloadToFile(
+            `${base}/cam_latest_photo?offset=${meta.offset || 0}&t=${Date.now()}`,
+            rawPath
+          )
+        } catch (dlErr) {
+          if (token !== this._reqToken) return { ok: false, stale: true }
+          return { ok: false, error: 'Lỗi tải ảnh từ Bridge' }
+        }
         if (token !== this._reqToken) return { ok: false, stale: true }
         const srcPath = (dl && dl.filePath) || rawPath
         const targetPath = `data://v_${reqId}.png`
-        const conv = await this.convert({
-          filePath: srcPath,
-          targetFilePath: targetPath
-        })
+        let conv
+        try {
+          conv = await this.convert({
+            filePath: srcPath,
+            targetFilePath: targetPath
+          })
+        } catch (convErr) {
+          if (token !== this._reqToken) return { ok: false, stale: true }
+          return { ok: false, error: 'Lỗi chuyển đổi ảnh' }
+        }
         if (token !== this._reqToken) return { ok: false, stale: true }
         const sendPath = (conv && conv.targetFilePath) || targetPath
         this.sendFile(sendPath, {

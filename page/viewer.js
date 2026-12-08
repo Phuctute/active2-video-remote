@@ -26,7 +26,7 @@ Page(
       downX: 0,
       sliding: false,
       slideStartX: 0,
-      sliderThumbX: THUMB_MIN_X
+      sliderThumbX: THUMB_MAX_X
     },
 
     build() {
@@ -51,12 +51,12 @@ Page(
         align_v: hmUI.align.CENTER_V
       })
 
-      // Left & right crescent bezel buttons (x: 4..68 and x: 398..462, y: 120..346)
+      // Left (<) = newer (-1), Right (>) = older (+1)
       this.makeArcBtn(4, 120, 64, 226, 'viewer_prev.png', () => {
-        if (!this.state.confirmOpen) this.stepOffset(1)
+        if (!this.state.confirmOpen) this.stepOffset(-1)
       })
       this.makeArcBtn(398, 120, 64, 226, 'viewer_next.png', () => {
-        if (!this.state.confirmOpen) this.stepOffset(-1)
+        if (!this.state.confirmOpen) this.stepOffset(1)
       })
 
       // Bottom crescent bezel buttons (y: 398..462)
@@ -120,11 +120,12 @@ Page(
       bindMediaTouch(this.photoImg)
       bindMediaTouch(this.emptyText)
 
-      this.buildDeleteOverlay()
+      this.deleteOverlayWidgets = []
       this.loadMedia(0)
     },
 
     onDestroy() {
+      this.hideDeleteConfirm()
       if (this.state.lastFilePath) {
         this.removeWatchFile(this.state.lastFilePath)
         this.state.lastFilePath = ''
@@ -137,15 +138,20 @@ Page(
       return img
     },
 
-    buildDeleteOverlay() {
+    showDeleteConfirm() {
+      if (this.state.deleting || this.state.confirmOpen) return
+      if (!this.state.mediaId && this.state.total <= 0) return
+      this.state.confirmOpen = true
+      this.state.sliding = false
+      this.state.sliderThumbX = THUMB_MAX_X
+
       const widgets = []
       const add = (w) => {
-        w.setProperty(hmUI.prop.VISIBLE, false)
         widgets.push(w)
         return w
       }
 
-      // Dimmed full-screen scrim to block taps behind overlay
+      // Dynamically created scrim so zero hidden widgets exist when closed
       const scrim = add(
         hmUI.createWidget(hmUI.widget.FILL_RECT, {
           x: 0,
@@ -195,13 +201,17 @@ Page(
         })
       )
 
+      const idx = (this.state.offset || 0) + 1
+      const tot = this.state.total || idx
+      const tag = this.state.mediaType === 'video' ? 'Video' : 'Ảnh'
+
       this.delSubText = add(
         hmUI.createWidget(hmUI.widget.TEXT, {
           x: 73,
           y: 162,
           w: 320,
           h: 28,
-          text: '',
+          text: `${tag} ${idx}/${tot}`,
           color: 0x94a3b8,
           text_size: 18,
           align_h: hmUI.align.CENTER_H,
@@ -209,7 +219,7 @@ Page(
         })
       )
 
-      // Slide-to-Delete track
+      // Slide-LEFT-to-Delete track
       add(
         hmUI.createWidget(hmUI.widget.FILL_RECT, {
           x: TRACK_X,
@@ -222,7 +232,7 @@ Page(
       )
       this.sliderFill = add(
         hmUI.createWidget(hmUI.widget.FILL_RECT, {
-          x: TRACK_X,
+          x: THUMB_MAX_X - 4,
           y: TRACK_Y,
           w: THUMB_SIZE + 8,
           h: TRACK_H,
@@ -244,11 +254,11 @@ Page(
 
       this.sliderLabel = add(
         hmUI.createWidget(hmUI.widget.TEXT, {
-          x: TRACK_X + 52,
+          x: TRACK_X + 12,
           y: TRACK_Y + 10,
           w: TRACK_W - 64,
           h: 40,
-          text: 'Trượt phải để Xoá >>',
+          text: '<< Trượt trái để Xoá',
           color: 0xfca5a5,
           text_size: 17,
           align_h: hmUI.align.CENTER_H,
@@ -258,7 +268,7 @@ Page(
 
       this.sliderThumb = add(
         hmUI.createWidget(hmUI.widget.FILL_RECT, {
-          x: THUMB_MIN_X,
+          x: THUMB_MAX_X,
           y: TRACK_Y + 4,
           w: THUMB_SIZE,
           h: THUMB_SIZE,
@@ -268,11 +278,11 @@ Page(
       )
       this.sliderThumbText = add(
         hmUI.createWidget(hmUI.widget.TEXT, {
-          x: THUMB_MIN_X,
+          x: THUMB_MAX_X,
           y: TRACK_Y + 4,
           w: THUMB_SIZE,
           h: THUMB_SIZE,
-          text: '>>',
+          text: '<<',
           color: 0xffffff,
           text_size: 20,
           align_h: hmUI.align.CENTER_H,
@@ -280,7 +290,7 @@ Page(
         })
       )
 
-      // Transparent touch-capture layer over the entire track for smooth dragging
+      // Touch-capture layer over the entire track for smooth left dragging
       const touchZone = add(
         hmUI.createWidget(hmUI.widget.TEXT, {
           x: TRACK_X,
@@ -294,7 +304,7 @@ Page(
       const finishSlide = () => {
         if (!this.state.sliding) return
         this.state.sliding = false
-        const progress = (this.state.sliderThumbX - THUMB_MIN_X) / SLIDE_SPAN
+        const progress = (THUMB_MAX_X - this.state.sliderThumbX) / SLIDE_SPAN
         if (progress >= 0.7) {
           this.hideDeleteConfirm()
           this.deleteCurrent()
@@ -305,7 +315,7 @@ Page(
 
       touchZone.addEventListener(hmUI.event.CLICK_DOWN, (info) => {
         if (!this.state.confirmOpen) return
-        if (info.x <= this.state.sliderThumbX + THUMB_SIZE + 30) {
+        if (info.x >= this.state.sliderThumbX - 30) {
           this.state.sliding = true
           this.state.slideStartX = info.x
         }
@@ -313,7 +323,7 @@ Page(
       touchZone.addEventListener(hmUI.event.MOVE, (info) => {
         if (!this.state.sliding || !this.state.confirmOpen) return
         const dx = info.x - this.state.slideStartX
-        const nx = Math.max(THUMB_MIN_X, Math.min(THUMB_MAX_X, Math.round(THUMB_MIN_X + dx)))
+        const nx = Math.max(THUMB_MIN_X, Math.min(THUMB_MAX_X, Math.round(THUMB_MAX_X + dx)))
         this.updateSliderPos(nx)
       })
       touchZone.addEventListener(hmUI.event.CLICK_UP, finishSlide)
@@ -341,8 +351,9 @@ Page(
 
     updateSliderPos(nx) {
       this.state.sliderThumbX = nx
-      const progress = (nx - THUMB_MIN_X) / SLIDE_SPAN
-      const fillW = Math.min(TRACK_W, Math.max(THUMB_SIZE + 8, nx - TRACK_X + THUMB_SIZE + 4))
+      const progress = (THUMB_MAX_X - nx) / SLIDE_SPAN
+      const fillX = Math.max(TRACK_X, nx - 4)
+      const fillW = Math.min(TRACK_W, Math.max(THUMB_SIZE + 8, TRACK_X + TRACK_W - fillX))
       if (this.sliderThumb) {
         this.sliderThumb.setProperty(hmUI.prop.X, nx)
         this.sliderThumb.setProperty(hmUI.prop.COLOR, progress >= 0.7 ? 0xdc2626 : 0xef4444)
@@ -351,11 +362,12 @@ Page(
         this.sliderThumbText.setProperty(hmUI.prop.X, nx)
       }
       if (this.sliderFill) {
+        this.sliderFill.setProperty(hmUI.prop.X, fillX)
         this.sliderFill.setProperty(hmUI.prop.W, fillW)
       }
       if (this.sliderLabel) {
         this.sliderLabel.setProperty(hmUI.prop.MORE, {
-          text: progress >= 0.7 ? 'Thả tay để Xoá' : 'Trượt phải để Xoá >>',
+          text: progress >= 0.7 ? 'Thả tay để Xoá' : '<< Trượt trái để Xoá',
           color: progress >= 0.7 ? 0xffffff : 0xfca5a5
         })
       }
@@ -363,35 +375,28 @@ Page(
 
     resetSlider() {
       this.state.sliding = false
-      this.updateSliderPos(THUMB_MIN_X)
-    },
-
-    showDeleteConfirm() {
-      if (this.state.deleting) return
-      if (!this.state.mediaId && this.state.total <= 0) return
-      this.state.confirmOpen = true
-      this.resetSlider()
-      if (this.delSubText) {
-        const idx = (this.state.offset || 0) + 1
-        const tot = this.state.total || idx
-        const tag = this.state.mediaType === 'video' ? 'Video' : 'Ảnh'
-        this.delSubText.setProperty(hmUI.prop.MORE, { text: `${tag} ${idx}/${tot}` })
-      }
-      if (this.deleteOverlayWidgets) {
-        for (let i = 0; i < this.deleteOverlayWidgets.length; i++) {
-          this.deleteOverlayWidgets[i].setProperty(hmUI.prop.VISIBLE, true)
-        }
-      }
+      this.updateSliderPos(THUMB_MAX_X)
     },
 
     hideDeleteConfirm() {
       this.state.confirmOpen = false
       this.state.sliding = false
-      if (this.deleteOverlayWidgets) {
-        for (let i = 0; i < this.deleteOverlayWidgets.length; i++) {
-          this.deleteOverlayWidgets[i].setProperty(hmUI.prop.VISIBLE, false)
+      if (this.deleteOverlayWidgets && this.deleteOverlayWidgets.length > 0) {
+        for (let i = this.deleteOverlayWidgets.length - 1; i >= 0; i--) {
+          try {
+            hmUI.deleteWidget(this.deleteOverlayWidgets[i])
+          } catch (e) {}
         }
+        this.deleteOverlayWidgets = []
+        try {
+          hmUI.redraw()
+        } catch (e) {}
       }
+      this.delSubText = null
+      this.sliderFill = null
+      this.sliderLabel = null
+      this.sliderThumb = null
+      this.sliderThumbText = null
     },
 
     removeWatchFile(filePath) {

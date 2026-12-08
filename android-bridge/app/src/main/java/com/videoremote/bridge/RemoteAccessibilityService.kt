@@ -192,7 +192,7 @@ class RemoteAccessibilityService : AccessibilityService() {
                 "/hold_end" -> { stopHold2x(); true }
                 "/vol_up" -> { adjustVolume(AudioManager.ADJUST_RAISE); true }
                 "/vol_down" -> { adjustVolume(AudioManager.ADJUST_LOWER); true }
-                "/cam_open" -> { openCamera(videoMode = false, forceIntent = false); true }
+                "/cam_open" -> { openCamera(); true }
                 "/cam_shutter" -> { triggerCameraShutter(); true }
                 "/cam_flip" -> { triggerCameraFlip(); true }
                 "/cam_photo" -> { switchCameraMode(video = false); true }
@@ -362,7 +362,7 @@ class RemoteAccessibilityService : AccessibilityService() {
         if (entry.mediaType == "video") {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 try {
-                    bmp = contentResolver.loadThumbnail(uri, Size(180, 180), null)
+                    bmp = contentResolver.loadThumbnail(uri, Size(160, 160), null)
                 } catch (_: Exception) {}
             }
             if (bmp == null && entry.path.isNotEmpty()) {
@@ -375,7 +375,7 @@ class RemoteAccessibilityService : AccessibilityService() {
             if (bounds.outWidth > 0 && bounds.outHeight > 0) {
                 var sample = 1
                 val maxDim = max(bounds.outWidth, bounds.outHeight)
-                while (maxDim / sample > 360) {
+                while (maxDim / sample > 320) {
                     sample *= 2
                 }
                 val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sample }
@@ -406,7 +406,7 @@ class RemoteAccessibilityService : AccessibilityService() {
         }
 
         val src = bmp ?: return null
-        val targetSize = 180
+        val targetSize = 160
         val outBmp = Bitmap.createBitmap(targetSize, targetSize, Bitmap.Config.RGB_565)
         val canvas = Canvas(outBmp)
         canvas.drawColor(Color.BLACK)
@@ -423,12 +423,12 @@ class RemoteAccessibilityService : AccessibilityService() {
             val badgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(210, 225, 29, 72) }
             val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = Color.WHITE
-                textSize = 14f
+                textSize = 12f
                 isFakeBoldText = true
                 textAlign = Paint.Align.CENTER
             }
-            canvas.drawRoundRect(RectF(108f, 8f, 172f, 30f), 10f, 10f, badgePaint)
-            canvas.drawText("VIDEO", 140f, 24f, textPaint)
+            canvas.drawRoundRect(RectF(96f, 6f, 154f, 26f), 8f, 8f, badgePaint)
+            canvas.drawText("VIDEO", 125f, 20f, textPaint)
         }
 
         val baos = ByteArrayOutputStream()
@@ -462,7 +462,10 @@ class RemoteAccessibilityService : AccessibilityService() {
 
         if (canDirect) {
             val entry = queryMediaAtOffset(0, targetId)
-                ?: return false to """{"ok":false,"error":"Không thấy ảnh"}"""
+            if (entry == null) {
+                lastAction = "delete:not_found"
+                return false to """{"ok":false,"error":"Không thấy ảnh"}"""
+            }
             val uri = mediaContentUri(entry.id, targetType ?: entry.mediaType)
             var deleted = false
             try {
@@ -481,16 +484,20 @@ class RemoteAccessibilityService : AccessibilityService() {
                 } catch (_: Exception) {}
             }
             return if (deleted) {
+                lastAction = "delete:direct_ok"
                 true to """{"ok":true,"deleted":true,"mode":"direct"}"""
             } else {
+                lastAction = "delete:direct_fail"
                 false to """{"ok":false,"error":"Xoá thất bại"}"""
             }
         }
 
         val ok = deleteViaUiSync()
         return if (ok) {
+            lastAction = "delete:ui_ok"
             true to """{"ok":true,"deleted":true,"mode":"ui"}"""
         } else {
+            lastAction = if (hasAnyMediaReadPerm()) "delete:need_manage_perm" else "delete:no_perm"
             bringPermissionPrompt()
             false to """{"ok":false,"error":"Cần quyền xoá"}"""
         }
@@ -635,15 +642,15 @@ class RemoteAccessibilityService : AccessibilityService() {
         mainHandler.post {
             holding2x = false
             val dm = resources.displayMetrics
-            val x = dm.widthPixels * 0.5f
-            val yStart = dm.heightPixels * (if (up) 0.72f else 0.28f)
-            val yEnd = dm.heightPixels * (if (up) 0.25f else 0.75f)
+            val x = dm.widthPixels * 0.42f
+            val yStart = dm.heightPixels * (if (up) 0.66f else 0.24f)
+            val yEnd = dm.heightPixels * (if (up) 0.16f else 0.76f)
             val path = Path().apply {
                 moveTo(x, yStart)
                 lineTo(x, yEnd)
             }
             val gesture = GestureDescription.Builder()
-                .addStroke(GestureDescription.StrokeDescription(path, 0, 210))
+                .addStroke(GestureDescription.StrokeDescription(path, 0, 300L))
                 .build()
             dispatchGesture(gesture, null, null)
         }
@@ -789,41 +796,21 @@ class RemoteAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun openCamera(videoMode: Boolean = false, forceIntent: Boolean = false) {
+    private fun openCamera() {
         mainHandler.post {
-            lastCamMode = if (videoMode) "video" else "photo"
-            val action = if (videoMode) {
-                MediaStore.INTENT_ACTION_VIDEO_CAMERA
-            } else {
-                MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA
-            }
+            lastCamMode = "photo"
             try {
-                if (!videoMode && !forceIntent) {
-                    val launch = packageManager.getLaunchIntentForPackage("com.oplus.camera")
-                    if (launch != null) {
-                        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
-                        startActivity(launch)
-                        return@post
-                    }
-                }
-                val flags = if (forceIntent) {
-                    Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
-                } else {
-                    Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-                }
-                val camIntent = Intent(action).apply {
-                    setPackage("com.oplus.camera")
-                    addFlags(flags)
-                }
-                if (camIntent.resolveActivity(packageManager) != null) {
-                    startActivity(camIntent)
+                val launch = packageManager.getLaunchIntentForPackage("com.oplus.camera")
+                if (launch != null) {
+                    launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+                    startActivity(launch)
                     return@post
                 }
             } catch (_: Exception) {}
 
             try {
-                val fallback = Intent(action)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+                val fallback = Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 startActivity(fallback)
             } catch (_: Exception) {}
         }
@@ -891,12 +878,17 @@ class RemoteAccessibilityService : AccessibilityService() {
 
     private fun findCameraModeNode(root: AccessibilityNodeInfo, video: Boolean): AccessibilityNodeInfo? {
         val dm = resources.displayMetrics
+        val minY = dm.heightPixels * 0.68f
+        val maxY = dm.heightPixels * 0.83f
+        val maxW = dm.widthPixels * 0.35f
         val candidates = collectUsableNodes(root).filter { node ->
             val r = Rect()
             node.getBoundsInScreen(r)
-            val inBottomCorner = r.centerY() > dm.heightPixels * 0.80f &&
-                (r.centerX() < dm.widthPixels * 0.28f || r.centerX() > dm.widthPixels * 0.72f)
-            !inBottomCorner
+            val inModeBand = r.centerY() >= minY && r.centerY() <= maxY &&
+                r.width() < maxW && r.height() < 150
+            val inBottomCorner = r.centerY() > dm.heightPixels * 0.78f &&
+                (r.centerX() < dm.widthPixels * 0.26f || r.centerX() > dm.widthPixels * 0.74f)
+            inModeBand && !inBottomCorner
         }
 
         val exactTargets = if (video) {
@@ -947,26 +939,62 @@ class RemoteAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun tapCameraModeNode(node: AccessibilityNodeInfo): String? {
-        val r = Rect()
-        node.getBoundsInScreen(r)
-        if (r.width() <= 0 || r.height() <= 0) return null
+    private fun performCameraModeSwipe(toVideo: Boolean) {
         val dm = resources.displayMetrics
-        if (node.isClickable && r.width() < dm.widthPixels * 0.45f) {
-            if (node.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
-                return "click(${r.centerX()},${r.centerY()})"
-            }
+        val y = dm.heightPixels * 0.48f
+        val xStart = dm.widthPixels * (if (toVideo) 0.22f else 0.78f)
+        val xEnd = dm.widthPixels * (if (toVideo) 0.78f else 0.22f)
+        val path = Path().apply {
+            moveTo(xStart, y)
+            lineTo(xEnd, y)
         }
-        tapAt(r.exactCenterX(), r.exactCenterY(), 65)
-        return "tap(${r.centerX()},${r.centerY()})"
+        val gesture = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0, 260L))
+            .build()
+        dispatchGesture(gesture, null, null)
     }
 
-    private fun relaunchCameraCold(video: Boolean, tag: String) {
-        lastAction = "$tag:relaunch"
-        performGlobalAction(GLOBAL_ACTION_HOME)
-        mainHandler.postDelayed({
-            openCamera(videoMode = video, forceIntent = true)
-        }, 350)
+    private fun applyCameraModeInApp(video: Boolean) {
+        val tag = if (video) "cam_video" else "cam_photo"
+        val root = rootInActiveWindow
+        val matched = if (root != null) findCameraModeNode(root, video) else null
+        val currentlyVideo = isCameraInVideoMode(root)
+
+        if (matched != null) {
+            val r = Rect()
+            matched.getBoundsInScreen(r)
+            if (r.width() > 0 && r.height() > 0) {
+                tapAt(r.exactCenterX(), r.exactCenterY(), 65)
+                lastAction = "$tag:tap(${r.centerX()},${r.centerY()})"
+                mainHandler.postDelayed({
+                    val stillVideo = isCameraInVideoMode(rootInActiveWindow)
+                    if (!video && stillVideo) {
+                        performCameraModeSwipe(toVideo = false)
+                        lastCamMode = "photo"
+                        lastAction = "$tag:tap+swipe"
+                    } else if (video && !stillVideo) {
+                        performCameraModeSwipe(toVideo = true)
+                        lastCamMode = "video"
+                        lastAction = "$tag:tap+swipe"
+                    } else {
+                        lastCamMode = if (video) "video" else "photo"
+                    }
+                }, 320)
+                return
+            }
+        }
+
+        if (!video && (currentlyVideo || lastCamMode == "video")) {
+            performCameraModeSwipe(toVideo = false)
+            lastCamMode = "photo"
+            lastAction = "$tag:swipe"
+        } else if (video && !currentlyVideo && lastCamMode != "video") {
+            performCameraModeSwipe(toVideo = true)
+            lastCamMode = "video"
+            lastAction = "$tag:swipe"
+        } else {
+            lastAction = "$tag:already"
+        }
     }
 
     private fun switchCameraMode(video: Boolean) {
@@ -979,49 +1007,21 @@ class RemoteAccessibilityService : AccessibilityService() {
             if (root != null && inCamera) {
                 if (findDeleteButton(root) != null) {
                     lastAction = "$tag:from_viewer"
-                    openCamera(videoMode = video, forceIntent = true)
+                    performGlobalAction(GLOBAL_ACTION_BACK)
+                    mainHandler.postDelayed({ applyCameraModeInApp(video) }, 400)
                     return@post
                 }
-
-                val matched = findCameraModeNode(root, video)
-                if (matched != null) {
-                    val r = Rect()
-                    matched.getBoundsInScreen(r)
-                    val how = if (!video) {
-                        if (r.width() > 0 && r.height() > 0) {
-                            tapAt(r.exactCenterX(), r.exactCenterY(), 65)
-                            "tap(${r.centerX()},${r.centerY()})"
-                        } else null
-                    } else {
-                        tapCameraModeNode(matched)
-                    }
-
-                    if (how != null) {
-                        lastAction = "$tag:$how"
-                        if (video) {
-                            lastCamMode = "video"
-                        } else {
-                            mainHandler.postDelayed({
-                                val freshRoot = rootInActiveWindow
-                                if (isCameraInVideoMode(freshRoot)) {
-                                    relaunchCameraCold(video = false, tag = tag)
-                                } else {
-                                    lastCamMode = "photo"
-                                }
-                            }, 350)
-                        }
-                        return@post
-                    }
-                }
-
-                if (!video) {
-                    relaunchCameraCold(video = false, tag = tag)
-                    return@post
-                }
+                applyCameraModeInApp(video)
+                return@post
             }
 
-            lastAction = "$tag:intent"
-            openCamera(videoMode = video, forceIntent = true)
+            openCamera()
+            if (video) {
+                lastAction = "$tag:open+switch"
+                mainHandler.postDelayed({ applyCameraModeInApp(video = true) }, 700)
+            } else {
+                lastAction = "$tag:open"
+            }
         }
     }
 
