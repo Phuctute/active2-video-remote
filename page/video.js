@@ -16,6 +16,7 @@ const LABELS = {
 const TAP_DELAY_MS = 175
 const HOLD_DELAY_MS = 420
 const HOLD_PING_MS = 1200
+const HOLD_MAX_MS = 16000
 const MOVE_JITTER_PX = 24
 const TAP_JITTER_PX = 28
 const SWIPE_DEBOUNCE_MS = 280
@@ -31,6 +32,7 @@ Page(
       tapTimer: null,
       holdTimer: null,
       holdPingTimer: null,
+      holdMaxTimer: null,
       holdEndRetryTimer: null,
       clearTimer: null,
       lastSwipeTs: 0
@@ -87,6 +89,7 @@ Page(
                 this.setStatus('Tua x2 >>', 0xfacc15, false)
                 sendBridgeCmd(this, 'hold_start')
                 this.startHoldPing()
+                this.startHoldMaxTimer()
               }
             }, HOLD_DELAY_MS)
           }
@@ -157,23 +160,15 @@ Page(
         })
       }
 
-      const pad = hmUI.createWidget(hmUI.widget.FILL_RECT, {
+      hmUI.createWidget(hmUI.widget.FILL_RECT, {
         x: 0,
         y: 0,
         w: 466,
         h: 466,
         color: 0x000000
       })
-      bindTouch(pad)
-      pad.addEventListener(hmUI.event.MOVE_OUT, () => {
-        this.state.downActive = false
-        this.clearHoldTimer()
-        if (this.state.holding2x) {
-          this.endHold2x()
-        }
-      })
 
-      const titleText = hmUI.createWidget(hmUI.widget.TEXT, {
+      hmUI.createWidget(hmUI.widget.TEXT, {
         x: 113,
         y: 44,
         w: 240,
@@ -183,7 +178,6 @@ Page(
         text_size: 16,
         align_h: hmUI.align.CENTER_H
       })
-      bindTouch(titleText)
 
       this.statusText = hmUI.createWidget(hmUI.widget.TEXT, {
         x: 106,
@@ -195,9 +189,8 @@ Page(
         text_size: 28,
         align_h: hmUI.align.CENTER_H
       })
-      bindTouch(this.statusText)
 
-      const hintText = hmUI.createWidget(hmUI.widget.TEXT, {
+      hmUI.createWidget(hmUI.widget.TEXT, {
         x: 96,
         y: 246,
         w: 336,
@@ -207,7 +200,22 @@ Page(
         text_size: 14,
         align_h: hmUI.align.CENTER_H
       })
-      bindTouch(hintText)
+
+      const touchLayer = hmUI.createWidget(hmUI.widget.TEXT, {
+        x: 0,
+        y: 0,
+        w: 466,
+        h: 466,
+        text: ''
+      })
+      bindTouch(touchLayer)
+      touchLayer.addEventListener(hmUI.event.MOVE_OUT, () => {
+        this.state.downActive = false
+        this.clearHoldTimer()
+        if (this.state.holding2x) {
+          this.endHold2x()
+        }
+      })
 
       const volPill = hmUI.createWidget(hmUI.widget.FILL_RECT, {
         x: 20,
@@ -291,6 +299,13 @@ Page(
       }
     },
 
+    clearHoldMaxTimer() {
+      if (this.state.holdMaxTimer) {
+        clearTimeout(this.state.holdMaxTimer)
+        this.state.holdMaxTimer = null
+      }
+    },
+
     clearHoldEndRetryTimer() {
       if (this.state.holdEndRetryTimer) {
         clearTimeout(this.state.holdEndRetryTimer)
@@ -309,6 +324,17 @@ Page(
       this.state.holdPingTimer = setTimeout(ping, HOLD_PING_MS)
     },
 
+    startHoldMaxTimer() {
+      this.clearHoldMaxTimer()
+      this.state.holdMaxTimer = setTimeout(() => {
+        this.state.holdMaxTimer = null
+        this.state.downActive = false
+        if (this.state.holding2x) {
+          this.endHold2x()
+        }
+      }, HOLD_MAX_MS)
+    },
+
     scheduleHoldEndRetry() {
       this.clearHoldEndRetryTimer()
       this.state.holdEndRetryTimer = setTimeout(() => {
@@ -321,6 +347,7 @@ Page(
 
     endHold2x() {
       this.clearHoldPingTimer()
+      this.clearHoldMaxTimer()
       this.clearHoldEndRetryTimer()
       if (!this.state.holding2x) return
       this.state.holding2x = false
@@ -408,6 +435,7 @@ Page(
       this.clearTapTimer()
       this.clearHoldTimer()
       this.endHold2x()
+      this.clearHoldMaxTimer()
       this.clearHoldEndRetryTimer()
       if (this.state.clearTimer) {
         clearTimeout(this.state.clearTimer)

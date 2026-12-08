@@ -61,6 +61,14 @@ class RemoteAccessibilityService : AccessibilityService() {
     @Volatile
     private var holding2x = false
     @Volatile
+    private var pendingHoldRelease = false
+    @Volatile
+    private var activeHoldStroke: GestureDescription.StrokeDescription? = null
+    @Volatile
+    private var holdX = 0f
+    @Volatile
+    private var holdY = 0f
+    @Volatile
     private var lastHoldPingTs = 0L
     @Volatile
     private var holdStartTs = 0L
@@ -68,6 +76,7 @@ class RemoteAccessibilityService : AccessibilityService() {
     private var lastPermPromptTs = 0L
     @Volatile
     private var lastCamMode: String = "photo"
+    private val holdWatchdogRunnable = Runnable { stopHold2x() }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -83,13 +92,16 @@ class RemoteAccessibilityService : AccessibilityService() {
     }
 
     override fun onInterrupt() {
-        holding2x = false
+        stopHold2x()
     }
 
     override fun onDestroy() {
         running = false
         isRunning = false
         holding2x = false
+        pendingHoldRelease = false
+        activeHoldStroke = null
+        mainHandler.removeCallbacks(holdWatchdogRunnable)
         try {
             serverSocket?.close()
         } catch (_: Exception) {}
@@ -188,7 +200,7 @@ class RemoteAccessibilityService : AccessibilityService() {
                 "/like" -> { performDoubleTap(); true }
                 "/pause" -> { performPause(); true }
                 "/hold_start" -> { startHold2x(); true }
-                "/hold_ping" -> { lastHoldPingTs = System.currentTimeMillis(); true }
+                "/hold_ping" -> { onHoldPing(); true }
                 "/hold_end" -> { stopHold2x(); true }
                 "/vol_up" -> { adjustVolume(AudioManager.ADJUST_RAISE); true }
                 "/vol_down" -> { adjustVolume(AudioManager.ADJUST_LOWER); true }
@@ -437,23 +449,34 @@ class RemoteAccessibilityService : AccessibilityService() {
         return baos.toByteArray()
     }
 
-    private fun openMediaOnPhone(id: Long?) {
-        mainHandler.post {
-            val entry = if (id != null) queryMediaAtOffset(0, id) else queryMediaAtOffset(0)
-            if (entry != null) {
-                val uri = mediaContentUri(entry.id, entry.mediaType)
-                val mime = if (entry.mediaType == "video") "video/*" else "image/*"
-                try {
-                    val intent = Intent(Intent.ACTION_VIEW).apply {
-                        setDataAndType(uri, mime)
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                    }
-                    startActivity(intent)
-                    return@post
-                } catch (_: Exception) {}
-            }
-            openPhoneGalleryApp()
+    private fun openMediaOnPhoneNow(id: Long?) {
+        val entry = if (id != null) queryMediaAtOffset(0, id) else queryMediaAtOffset(0)
+        if (entry != null) {
+            val uri = mediaContentUri(entry.id, entry.mediaType)
+            val mime = if (entry.mediaType == "video") "video/*" else "image/*"
+            try {
+                val intent = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(uri, mime)
+                    addFlags(
+                        Intent.FLAG_ACTIVITY_NEW_TASK or
+                            Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                            Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                            Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    )
+                }
+                startActivity(intent)
+                return
+            } catch (_: Exception) {}
         }
+        openPhoneGalleryApp()
+    }
+
+    private fun openMediaOnPhone(id: Long?) {
+        mainHandler.post { openMediaOnPhoneNow(id) }
+    }
+
+    private fun openMediaOnPhoneSync(id: Long?) {
+        runOnMainSync { openMediaOnPhoneNow(id) }
     }
 
     private fun deleteMediaSync(targetId: Long?, targetType: String?): Pair<Boolean, String> {
@@ -492,6 +515,16 @@ class RemoteAccessibilityService : AccessibilityService() {
             }
         }
 
+        var hasDeleteBtn = false
+        runOnMainSync {
+            val root = rootInActiveWindow
+            hasDeleteBtn = root != null && findDeleteButton(root) != null
+        }
+        if (!hasDeleteBtn) {
+            openMediaOnPhoneSync(targetId)
+            try { Thread.sleep(900) } catch (_: InterruptedException) {}
+        }
+
         val ok = deleteViaUiSync()
         return if (ok) {
             lastAction = "delete:ui_ok"
@@ -517,9 +550,9 @@ class RemoteAccessibilityService : AccessibilityService() {
             }
         }
 
-        if (!clickedDelete && currentPkg.contains("camera", ignoreCase = true)) {
+        if (!clickedDelete) {
             for (attempt in 0 until 4) {
-                try { Thread.sleep(500) } catch (_: InterruptedException) {}
+                try { Thread.sleep(450) } catch (_: InterruptedException) {}
                 runOnMainSync {
                     val root = rootInActiveWindow
                     val delNode = if (root != null) findDeleteButton(root) else null
@@ -577,59 +610,95 @@ class RemoteAccessibilityService : AccessibilityService() {
         }
     }
 
+    private fun scheduleHoldWatchdog() {
+        mainHandler.removeCallbacks(holdWatchdogRunnable)
+        val now = System.currentTimeMillis()
+        val remainingMax = 20000L - (now - holdStartTs)
+        if (remainingMax <= 0L) {
+            stopHold2x()
+            return
+        }
+        val delay = min(2600L, remainingMax)
+        mainHandler.postDelayed(holdWatchdogRunnable, delay)
+    }
+
+    private fun onHoldPing() {
+        lastHoldPingTs = System.currentTimeMillis()
+        mainHandler.post {
+            if (holding2x) {
+                scheduleHoldWatchdog()
+            }
+        }
+    }
+
+    private fun dispatchHoldRelease(stroke: GestureDescription.StrokeDescription) {
+        val endPath = Path().apply { moveTo(holdX, holdY) }
+        val endStroke = stroke.continueStroke(endPath, 0, 20L, false)
+        val endGesture = GestureDescription.Builder().addStroke(endStroke).build()
+        val ok = dispatchGesture(endGesture, null, null)
+        if (!ok) {
+            val dm = resources.displayMetrics
+            tapAt(dm.widthPixels * 0.04f, dm.heightPixels * 0.5f, 20L)
+        }
+    }
+
     private fun startHold2x() {
         mainHandler.post {
             val now = System.currentTimeMillis()
             lastHoldPingTs = now
-            if (holding2x) return@post
+            if (holding2x) {
+                scheduleHoldWatchdog()
+                return@post
+            }
             holding2x = true
+            pendingHoldRelease = false
+            activeHoldStroke = null
             holdStartTs = now
             val dm = resources.displayMetrics
-            val x = dm.widthPixels * 0.88f
-            val y = dm.heightPixels * 0.45f
-            val path = Path().apply { moveTo(x, y) }
-            val stroke = GestureDescription.StrokeDescription(path, 0, 140, true)
-            continueHold2x(stroke, path, x, y)
-        }
-    }
-
-    private fun continueHold2x(stroke: GestureDescription.StrokeDescription, path: Path, x: Float, y: Float) {
-        val gesture = GestureDescription.Builder().addStroke(stroke).build()
-        val dispatched = dispatchGesture(gesture, object : GestureResultCallback() {
-            override fun onCompleted(gestureDescription: GestureDescription?) {
-                val now = System.currentTimeMillis()
-                val keepHolding = holding2x &&
-                    (now - lastHoldPingTs < 2600L) &&
-                    (now - holdStartTs < 20000L)
-                if (keepHolding) {
-                    val next = stroke.continueStroke(path, 0, 140, true)
-                    continueHold2x(next, path, x, y)
-                } else {
-                    holding2x = false
-                    if (stroke.willContinue()) {
-                        val endPath = Path().apply {
-                            moveTo(x, y)
-                            lineTo(x, y + 1f)
-                        }
-                        val endStroke = stroke.continueStroke(endPath, 0, 30, false)
-                        val endGesture = GestureDescription.Builder().addStroke(endStroke).build()
-                        dispatchGesture(endGesture, null, null)
+            holdX = dm.widthPixels * 0.88f
+            holdY = dm.heightPixels * 0.45f
+            val path = Path().apply { moveTo(holdX, holdY) }
+            val stroke = GestureDescription.StrokeDescription(path, 0, 80L, true)
+            val gesture = GestureDescription.Builder().addStroke(stroke).build()
+            val dispatched = dispatchGesture(gesture, object : GestureResultCallback() {
+                override fun onCompleted(gestureDescription: GestureDescription?) {
+                    if (pendingHoldRelease || !holding2x) {
+                        activeHoldStroke = null
+                        dispatchHoldRelease(stroke)
+                    } else {
+                        activeHoldStroke = stroke
                     }
                 }
-            }
 
-            override fun onCancelled(gestureDescription: GestureDescription?) {
+                override fun onCancelled(gestureDescription: GestureDescription?) {
+                    holding2x = false
+                    pendingHoldRelease = false
+                    activeHoldStroke = null
+                    mainHandler.removeCallbacks(holdWatchdogRunnable)
+                }
+            }, mainHandler)
+            if (dispatched) {
+                scheduleHoldWatchdog()
+            } else {
                 holding2x = false
+                pendingHoldRelease = false
+                activeHoldStroke = null
             }
-        }, mainHandler)
-        if (!dispatched) {
-            holding2x = false
         }
     }
 
     private fun stopHold2x() {
         holding2x = false
+        pendingHoldRelease = true
         lastAction = "hold_end"
+        mainHandler.post {
+            mainHandler.removeCallbacks(holdWatchdogRunnable)
+            val stroke = activeHoldStroke
+            activeHoldStroke = null
+            if (stroke != null) {
+                dispatchHoldRelease(stroke)
+            }
+        }
     }
 
     private fun performPhoneBack() {
@@ -640,7 +709,7 @@ class RemoteAccessibilityService : AccessibilityService() {
 
     private fun performSwipe(up: Boolean) {
         mainHandler.post {
-            holding2x = false
+            if (holding2x || activeHoldStroke != null) stopHold2x()
             val dm = resources.displayMetrics
             val x = dm.widthPixels * 0.42f
             val yStart = dm.heightPixels * (if (up) 0.66f else 0.24f)
@@ -658,7 +727,7 @@ class RemoteAccessibilityService : AccessibilityService() {
 
     private fun performDoubleTap() {
         mainHandler.post {
-            holding2x = false
+            if (holding2x || activeHoldStroke != null) stopHold2x()
             val dm = resources.displayMetrics
             val x = dm.widthPixels * 0.5f
             val y = dm.heightPixels * 0.45f
@@ -702,8 +771,8 @@ class RemoteAccessibilityService : AccessibilityService() {
 
     private fun performPause() {
         mainHandler.post {
-            if (holding2x) {
-                holding2x = false
+            if (holding2x || activeHoldStroke != null) {
+                stopHold2x()
             }
             val dm = resources.displayMetrics
             val root = rootInActiveWindow

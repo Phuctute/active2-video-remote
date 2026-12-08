@@ -21,12 +21,37 @@ Page(
       loading: false,
       deleting: false,
       confirmOpen: false,
+      openedOnPhone: false,
       activeReqId: 0,
       lastFilePath: '',
       downX: 0,
       sliding: false,
       slideStartX: 0,
       sliderThumbX: THUMB_MAX_X
+    },
+
+    onInit() {
+      try {
+        const gd = getApp()._options.globalData
+        if (gd && gd._inboxNeedsReinit && gd.fileTransferLib) {
+          gd.fileTransferLib.init()
+          gd._inboxNeedsReinit = false
+        }
+      } catch (e) {}
+      this.state.offset = 0
+      this.state.total = 0
+      this.state.mediaId = ''
+      this.state.mediaType = 'photo'
+      this.state.loading = false
+      this.state.deleting = false
+      this.state.confirmOpen = false
+      this.state.sliding = false
+      this.state.openedOnPhone = false
+      this.state.activeReqId = Date.now()
+      this.state.lastFilePath = ''
+      this.state.downX = 0
+      this.state.slideStartX = 0
+      this.state.sliderThumbX = THUMB_MAX_X
     },
 
     build() {
@@ -125,6 +150,10 @@ Page(
     },
 
     onDestroy() {
+      try {
+        const gd = getApp()._options.globalData
+        if (gd) gd._inboxNeedsReinit = true
+      } catch (e) {}
       this.hideDeleteConfirm()
       if (this.state.lastFilePath) {
         this.removeWatchFile(this.state.lastFilePath)
@@ -162,10 +191,9 @@ Page(
           alpha: 225
         })
       )
-      scrim.addEventListener(hmUI.event.CLICK_UP, () => {})
 
       // Modal card
-      add(
+      const modalCard = add(
         hmUI.createWidget(hmUI.widget.FILL_RECT, {
           x: 53,
           y: 112,
@@ -290,13 +318,13 @@ Page(
         })
       )
 
-      // Touch-capture layer over the entire track for smooth left dragging
+      // Expanded touch-capture layer over the track for smooth left dragging
       const touchZone = add(
         hmUI.createWidget(hmUI.widget.TEXT, {
-          x: TRACK_X,
-          y: TRACK_Y - 8,
-          w: TRACK_W,
-          h: TRACK_H + 16,
+          x: 20,
+          y: TRACK_Y - 24,
+          w: 426,
+          h: TRACK_H + 48,
           text: ''
         })
       )
@@ -313,6 +341,19 @@ Page(
         }
       }
 
+      const handleMove = (info) => {
+        if (!this.state.sliding || !this.state.confirmOpen) return
+        const dx = info.x - this.state.slideStartX
+        const nx = Math.max(THUMB_MIN_X, Math.min(THUMB_MAX_X, Math.round(THUMB_MAX_X + dx)))
+        this.updateSliderPos(nx)
+        const progress = (THUMB_MAX_X - nx) / SLIDE_SPAN
+        if (progress >= 0.92) {
+          this.state.sliding = false
+          this.hideDeleteConfirm()
+          this.deleteCurrent()
+        }
+      }
+
       touchZone.addEventListener(hmUI.event.CLICK_DOWN, (info) => {
         if (!this.state.confirmOpen) return
         if (info.x >= this.state.sliderThumbX - 30) {
@@ -320,14 +361,15 @@ Page(
           this.state.slideStartX = info.x
         }
       })
-      touchZone.addEventListener(hmUI.event.MOVE, (info) => {
-        if (!this.state.sliding || !this.state.confirmOpen) return
-        const dx = info.x - this.state.slideStartX
-        const nx = Math.max(THUMB_MIN_X, Math.min(THUMB_MAX_X, Math.round(THUMB_MAX_X + dx)))
-        this.updateSliderPos(nx)
-      })
+      touchZone.addEventListener(hmUI.event.MOVE, handleMove)
       touchZone.addEventListener(hmUI.event.CLICK_UP, finishSlide)
       touchZone.addEventListener(hmUI.event.MOVE_OUT, finishSlide)
+
+      // Also catch move & finger-lift anywhere on scrim or modalCard
+      scrim.addEventListener(hmUI.event.MOVE, handleMove)
+      scrim.addEventListener(hmUI.event.CLICK_UP, finishSlide)
+      modalCard.addEventListener(hmUI.event.MOVE, handleMove)
+      modalCard.addEventListener(hmUI.event.CLICK_UP, finishSlide)
 
       // Safe Cancel button
       add(
@@ -485,6 +527,12 @@ Page(
           this.state.offset = typeof res.offset === 'number' ? res.offset : offset
           const tag = this.state.mediaType === 'video' ? 'Video' : 'Ảnh'
           this.setHeader(`${tag} ${this.state.offset + 1}/${this.state.total || 1}`, 0x38bdf8)
+          if (this.state.openedOnPhone && res.id) {
+            this.request({
+              method: 'CMD',
+              params: { action: `cam_open_media?id=${res.id}&type=${res.mediaType || 'photo'}` }
+            }).catch(() => {})
+          }
         } else if (res && res.stale) {
           return
         } else {
@@ -510,6 +558,7 @@ Page(
 
     async openOnPhone() {
       if (!this.state.mediaId || this.state.deleting) return
+      this.state.openedOnPhone = true
       this.setHeader('Đang mở trên ĐT...', 0x38bdf8)
       try {
         await this.request({
