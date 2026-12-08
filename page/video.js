@@ -15,6 +15,7 @@ const LABELS = {
 
 const TAP_DELAY_MS = 175
 const HOLD_DELAY_MS = 420
+const HOLD_PING_MS = 1200
 const MOVE_JITTER_PX = 24
 const TAP_JITTER_PX = 28
 const SWIPE_DEBOUNCE_MS = 280
@@ -29,6 +30,8 @@ Page(
       holding2x: false,
       tapTimer: null,
       holdTimer: null,
+      holdPingTimer: null,
+      holdEndRetryTimer: null,
       clearTimer: null,
       lastSwipeTs: 0
     },
@@ -79,9 +82,11 @@ Page(
               this.state.holdTimer = null
               if (this.state.downActive && !this.state.moved) {
                 this.clearTapTimer()
+                this.clearHoldEndRetryTimer()
                 this.state.holding2x = true
                 this.setStatus('Tua x2 >>', 0xfacc15, false)
                 sendBridgeCmd(this, 'hold_start')
+                this.startHoldPing()
               }
             }, HOLD_DELAY_MS)
           }
@@ -108,9 +113,7 @@ Page(
           this.clearHoldTimer()
 
           if (this.state.holding2x) {
-            this.state.holding2x = false
-            this.setStatus('Tốc độ 1x', 0x94a3b8, true)
-            sendBridgeCmd(this, 'hold_end')
+            this.endHold2x()
             return
           }
 
@@ -162,6 +165,13 @@ Page(
         color: 0x000000
       })
       bindTouch(pad)
+      pad.addEventListener(hmUI.event.MOVE_OUT, () => {
+        this.state.downActive = false
+        this.clearHoldTimer()
+        if (this.state.holding2x) {
+          this.endHold2x()
+        }
+      })
 
       const titleText = hmUI.createWidget(hmUI.widget.TEXT, {
         x: 113,
@@ -208,6 +218,12 @@ Page(
         color: 0x161922
       })
       volPill.addEventListener(hmUI.event.CLICK_UP, (info) => {
+        if (this.state.holding2x) {
+          this.state.downActive = false
+          this.clearHoldTimer()
+          this.endHold2x()
+          return
+        }
         this.runCmd(info.y < 233 ? 'vol_up' : 'vol_down')
       })
 
@@ -227,6 +243,12 @@ Page(
         src: 'vol_up.png'
       })
       volUpImg.addEventListener(hmUI.event.CLICK_UP, () => {
+        if (this.state.holding2x) {
+          this.state.downActive = false
+          this.clearHoldTimer()
+          this.endHold2x()
+          return
+        }
         this.runCmd('vol_up')
       })
 
@@ -238,6 +260,12 @@ Page(
         src: 'vol_down.png'
       })
       volDownImg.addEventListener(hmUI.event.CLICK_UP, () => {
+        if (this.state.holding2x) {
+          this.state.downActive = false
+          this.clearHoldTimer()
+          this.endHold2x()
+          return
+        }
         this.runCmd('vol_down')
       })
     },
@@ -256,10 +284,74 @@ Page(
       }
     },
 
+    clearHoldPingTimer() {
+      if (this.state.holdPingTimer) {
+        clearTimeout(this.state.holdPingTimer)
+        this.state.holdPingTimer = null
+      }
+    },
+
+    clearHoldEndRetryTimer() {
+      if (this.state.holdEndRetryTimer) {
+        clearTimeout(this.state.holdEndRetryTimer)
+        this.state.holdEndRetryTimer = null
+      }
+    },
+
+    startHoldPing() {
+      this.clearHoldPingTimer()
+      const ping = () => {
+        this.state.holdPingTimer = null
+        if (!this.state.holding2x) return
+        sendBridgeCmd(this, 'hold_ping')
+        this.state.holdPingTimer = setTimeout(ping, HOLD_PING_MS)
+      }
+      this.state.holdPingTimer = setTimeout(ping, HOLD_PING_MS)
+    },
+
+    scheduleHoldEndRetry() {
+      this.clearHoldEndRetryTimer()
+      this.state.holdEndRetryTimer = setTimeout(() => {
+        this.state.holdEndRetryTimer = null
+        if (!this.state.holding2x) {
+          sendBridgeCmd(this, 'hold_end')
+        }
+      }, 200)
+    },
+
+    endHold2x() {
+      this.clearHoldPingTimer()
+      this.clearHoldEndRetryTimer()
+      if (!this.state.holding2x) return
+      this.state.holding2x = false
+      this.setStatus('Tốc độ 1x', 0x94a3b8, true)
+      sendBridgeCmd(this, 'hold_end')
+      try {
+        this.request({ method: 'CMD', params: { action: 'hold_end' } })
+          .then((res) => {
+            if ((!res || res.ok === false) && !this.state.holding2x) {
+              this.scheduleHoldEndRetry()
+            }
+          })
+          .catch(() => {
+            if (!this.state.holding2x) {
+              this.scheduleHoldEndRetry()
+            }
+          })
+      } catch (e) {
+        if (!this.state.holding2x) {
+          this.scheduleHoldEndRetry()
+        }
+      }
+    },
+
     cancelPendingTouch() {
       this.state.downActive = false
       this.clearHoldTimer()
       this.clearTapTimer()
+      if (this.state.holding2x) {
+        this.endHold2x()
+      }
     },
 
     handleTap() {
@@ -305,13 +397,18 @@ Page(
       sendBridgeCmd(this, action)
     },
 
+    onPause() {
+      this.state.downActive = false
+      this.clearHoldTimer()
+      this.endHold2x()
+    },
+
     onDestroy() {
+      this.state.downActive = false
       this.clearTapTimer()
       this.clearHoldTimer()
-      if (this.state.holding2x) {
-        this.state.holding2x = false
-        sendBridgeCmd(this, 'hold_end')
-      }
+      this.endHold2x()
+      this.clearHoldEndRetryTimer()
       if (this.state.clearTimer) {
         clearTimeout(this.state.clearTimer)
         this.state.clearTimer = null

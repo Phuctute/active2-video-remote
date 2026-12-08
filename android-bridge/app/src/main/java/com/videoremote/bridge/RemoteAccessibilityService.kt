@@ -61,6 +61,10 @@ class RemoteAccessibilityService : AccessibilityService() {
     @Volatile
     private var holding2x = false
     @Volatile
+    private var lastHoldPingTs = 0L
+    @Volatile
+    private var holdStartTs = 0L
+    @Volatile
     private var lastPermPromptTs = 0L
     @Volatile
     private var lastCamMode: String = "photo"
@@ -184,6 +188,7 @@ class RemoteAccessibilityService : AccessibilityService() {
                 "/like" -> { performDoubleTap(); true }
                 "/pause" -> { performPause(); true }
                 "/hold_start" -> { startHold2x(); true }
+                "/hold_ping" -> { lastHoldPingTs = System.currentTimeMillis(); true }
                 "/hold_end" -> { stopHold2x(); true }
                 "/vol_up" -> { adjustVolume(AudioManager.ADJUST_RAISE); true }
                 "/vol_down" -> { adjustVolume(AudioManager.ADJUST_LOWER); true }
@@ -199,7 +204,7 @@ class RemoteAccessibilityService : AccessibilityService() {
                 else -> false
             }
 
-            if (ok && path != "/status" && path != "/") {
+            if (ok && path != "/status" && path != "/" && path != "/pause" && path != "/cam_photo" && path != "/cam_video" && path != "/hold_ping") {
                 lastAction = path.removePrefix("/")
             }
 
@@ -567,28 +572,42 @@ class RemoteAccessibilityService : AccessibilityService() {
 
     private fun startHold2x() {
         mainHandler.post {
+            val now = System.currentTimeMillis()
+            lastHoldPingTs = now
             if (holding2x) return@post
             holding2x = true
+            holdStartTs = now
             val dm = resources.displayMetrics
             val x = dm.widthPixels * 0.88f
             val y = dm.heightPixels * 0.45f
             val path = Path().apply { moveTo(x, y) }
-            val stroke = GestureDescription.StrokeDescription(path, 0, 220, true)
-            continueHold2x(stroke, path)
+            val stroke = GestureDescription.StrokeDescription(path, 0, 140, true)
+            continueHold2x(stroke, path, x, y)
         }
     }
 
-    private fun continueHold2x(stroke: GestureDescription.StrokeDescription, path: Path) {
+    private fun continueHold2x(stroke: GestureDescription.StrokeDescription, path: Path, x: Float, y: Float) {
         val gesture = GestureDescription.Builder().addStroke(stroke).build()
-        dispatchGesture(gesture, object : GestureResultCallback() {
+        val dispatched = dispatchGesture(gesture, object : GestureResultCallback() {
             override fun onCompleted(gestureDescription: GestureDescription?) {
-                if (holding2x) {
-                    val next = stroke.continueStroke(path, 0, 220, true)
-                    continueHold2x(next, path)
-                } else if (stroke.willContinue()) {
-                    val endStroke = stroke.continueStroke(path, 0, 20, false)
-                    val endGesture = GestureDescription.Builder().addStroke(endStroke).build()
-                    dispatchGesture(endGesture, null, null)
+                val now = System.currentTimeMillis()
+                val keepHolding = holding2x &&
+                    (now - lastHoldPingTs < 2600L) &&
+                    (now - holdStartTs < 20000L)
+                if (keepHolding) {
+                    val next = stroke.continueStroke(path, 0, 140, true)
+                    continueHold2x(next, path, x, y)
+                } else {
+                    holding2x = false
+                    if (stroke.willContinue()) {
+                        val endPath = Path().apply {
+                            moveTo(x, y)
+                            lineTo(x, y + 1f)
+                        }
+                        val endStroke = stroke.continueStroke(endPath, 0, 30, false)
+                        val endGesture = GestureDescription.Builder().addStroke(endStroke).build()
+                        dispatchGesture(endGesture, null, null)
+                    }
                 }
             }
 
@@ -596,10 +615,14 @@ class RemoteAccessibilityService : AccessibilityService() {
                 holding2x = false
             }
         }, mainHandler)
+        if (!dispatched) {
+            holding2x = false
+        }
     }
 
     private fun stopHold2x() {
         holding2x = false
+        lastAction = "hold_end"
     }
 
     private fun performPhoneBack() {
@@ -610,6 +633,7 @@ class RemoteAccessibilityService : AccessibilityService() {
 
     private fun performSwipe(up: Boolean) {
         mainHandler.post {
+            holding2x = false
             val dm = resources.displayMetrics
             val x = dm.widthPixels * 0.5f
             val yStart = dm.heightPixels * (if (up) 0.72f else 0.28f)
@@ -627,6 +651,7 @@ class RemoteAccessibilityService : AccessibilityService() {
 
     private fun performDoubleTap() {
         mainHandler.post {
+            holding2x = false
             val dm = resources.displayMetrics
             val x = dm.widthPixels * 0.5f
             val y = dm.heightPixels * 0.45f
@@ -640,37 +665,116 @@ class RemoteAccessibilityService : AccessibilityService() {
         }
     }
 
+    private fun dispatchMediaPlayPause() {
+        val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE))
+        am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE))
+    }
+
+    private fun findExplicitPlayPauseButton(root: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+        if (root == null) return null
+        val exactLabels = setOf(
+            "tạm dừng", "phát", "tạm dừng video", "phát video",
+            "pause", "play", "pause video", "play video"
+        )
+        val nodes = collectUsableNodes(root)
+        return nodes.firstOrNull { node ->
+            val id = (node.viewIdResourceName ?: "").lowercase()
+            id.contains("player_control_play_pause_replay_button") ||
+                id.contains("play_pause") ||
+                id.contains("pause_btn") ||
+                id.contains("play_btn") ||
+                id.contains("exo_pause") ||
+                id.contains("exo_play")
+        } ?: nodes.firstOrNull { node ->
+            val desc = (node.contentDescription?.toString() ?: "").trim().lowercase()
+            val txt = (node.text?.toString() ?: "").trim().lowercase()
+            desc in exactLabels || txt in exactLabels
+        }
+    }
+
     private fun performPause() {
         mainHandler.post {
             if (holding2x) {
                 holding2x = false
             }
+            val dm = resources.displayMetrics
             val root = rootInActiveWindow
             val activePkg = root?.packageName?.toString()?.takeIf { it != "com.android.systemui" } ?: currentPkg
             val pkg = activePkg.lowercase()
-            val musicApps = listOf("spotify", "zing", "nhaccuatui", "soundcloud", "music")
-            if (musicApps.any { pkg.contains(it) }) {
-                val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
-                am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE))
-                am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE))
+            val shortPkg = pkg.substringAfterLast('.').ifEmpty { "unknown" }
+
+            // 1. TikTok / Douyin: always tap center-upper video area
+            val tiktokApps = listOf("tiktok", "musically", "trill", "aweme")
+            if (tiktokApps.any { pkg.contains(it) }) {
+                tapAt(dm.widthPixels * 0.5f, dm.heightPixels * 0.45f, 65)
+                lastAction = "pause:$shortPkg:tap_tiktok"
                 return@post
             }
 
-            if (pkg.contains("youtube")) {
-                val isShorts = root != null && findNode(root) {
-                    val id = (it.viewIdResourceName ?: "").lowercase()
-                    id.contains("reel") || id.contains("shorts")
-                } != null
-                if (!isShorts) {
-                    val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
-                    am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE))
-                    am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE))
-                    return@post
+            // 2. Music apps: click visible play/pause button if present, plus media key fallback
+            val musicApps = listOf("spotify", "zing", "nhaccuatui", "soundcloud", "music")
+            if (musicApps.any { pkg.contains(it) }) {
+                val btn = findExplicitPlayPauseButton(root)
+                if (btn != null && clickNodeOrTap(btn)) {
+                    lastAction = "pause:$shortPkg:btn"
+                } else {
+                    dispatchMediaPlayPause()
+                    lastAction = "pause:$shortPkg:media"
                 }
+                return@post
             }
 
-            val dm = resources.displayMetrics
-            tapAt(dm.widthPixels * 0.5f, dm.heightPixels * 0.45f, 75)
+            // 3. YouTube (Shorts vs regular player)
+            if (pkg.contains("youtube")) {
+                val isShorts = root != null && findNode(root) { node ->
+                    val id = (node.viewIdResourceName ?: "").lowercase()
+                    val txt = (node.text?.toString() ?: "").lowercase()
+                    val desc = (node.contentDescription?.toString() ?: "").lowercase()
+                    id.contains("reel") || id.contains("shorts") || id.contains("short_video") ||
+                        (node.isSelected && (txt.contains("shorts") || desc.contains("shorts")))
+                } != null
+
+                if (isShorts) {
+                    tapAt(dm.widthPixels * 0.5f, dm.heightPixels * 0.45f, 65)
+                    lastAction = "pause:$shortPkg:shorts_tap"
+                    return@post
+                }
+
+                val existingBtn = findExplicitPlayPauseButton(root)
+                if (existingBtn != null && clickNodeOrTap(existingBtn)) {
+                    lastAction = "pause:$shortPkg:yt_btn"
+                    return@post
+                }
+
+                dispatchMediaPlayPause()
+                tapAt(dm.widthPixels * 0.5f, dm.heightPixels * 0.22f, 65)
+                lastAction = "pause:$shortPkg:yt_media+tap"
+                mainHandler.postDelayed({
+                    val overlayBtn = findExplicitPlayPauseButton(rootInActiveWindow)
+                    if (overlayBtn != null && clickNodeOrTap(overlayBtn)) {
+                        lastAction = "pause:$shortPkg:yt_overlay_btn"
+                    }
+                }, 220)
+                return@post
+            }
+
+            // 4. Explicit already-visible Play/Pause button in other apps
+            val visibleBtn = findExplicitPlayPauseButton(root)
+            if (visibleBtn != null && clickNodeOrTap(visibleBtn)) {
+                lastAction = "pause:$shortPkg:btn"
+                return@post
+            }
+
+            // 5. All other apps (Instagram / Facebook / etc.): tap + check for revealed overlay button
+            tapAt(dm.widthPixels * 0.5f, dm.heightPixels * 0.45f, 65)
+            lastAction = "pause:$shortPkg:tap"
+            mainHandler.postDelayed({
+                val overlayBtn = findExplicitPlayPauseButton(rootInActiveWindow)
+                if (overlayBtn != null && clickNodeOrTap(overlayBtn)) {
+                    lastAction = "pause:$shortPkg:tap+btn"
+                }
+            }, 220)
         }
     }
 
@@ -843,80 +947,81 @@ class RemoteAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun isCameraInPhotoMode(root: AccessibilityNodeInfo?): Boolean {
-        if (root == null) return false
-        val nodes = collectUsableNodes(root)
-        return nodes.any { node ->
-            val id = (node.viewIdResourceName ?: "").lowercase()
-            val txt = (node.text?.toString() ?: "").trim().lowercase()
-            val desc = (node.contentDescription?.toString() ?: "").trim().lowercase()
-            val isPhotoShutter = id.contains("shutter") &&
-                (desc.contains("chụp") || desc.contains("take photo") || desc.contains("capture")) &&
-                !desc.contains("quay") && !desc.contains("record")
-            val isPhotoSelected = node.isSelected && (txt == "ảnh" || txt == "photo" || txt == "chụp ảnh" || desc == "ảnh" || desc == "photo")
-            isPhotoShutter || isPhotoSelected
+    private fun tapCameraModeNode(node: AccessibilityNodeInfo): String? {
+        val r = Rect()
+        node.getBoundsInScreen(r)
+        if (r.width() <= 0 || r.height() <= 0) return null
+        val dm = resources.displayMetrics
+        if (node.isClickable && r.width() < dm.widthPixels * 0.45f) {
+            if (node.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                return "click(${r.centerX()},${r.centerY()})"
+            }
         }
+        tapAt(r.exactCenterX(), r.exactCenterY(), 65)
+        return "tap(${r.centerX()},${r.centerY()})"
     }
 
-    private fun performCameraModeSwipeVideoToPhoto() {
-        val dm = resources.displayMetrics
-        val y = dm.heightPixels * 0.50f
-        val xStart = dm.widthPixels * 0.75f
-        val xEnd = dm.widthPixels * 0.25f
-        val path = Path().apply {
-            moveTo(xStart, y)
-            lineTo(xEnd, y)
-        }
-        val gesture = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(path, 0, 220))
-            .build()
-        dispatchGesture(gesture, null, null)
+    private fun relaunchCameraCold(video: Boolean, tag: String) {
+        lastAction = "$tag:relaunch"
+        performGlobalAction(GLOBAL_ACTION_HOME)
+        mainHandler.postDelayed({
+            openCamera(videoMode = video, forceIntent = true)
+        }, 350)
     }
 
     private fun switchCameraMode(video: Boolean) {
         mainHandler.post {
+            val tag = if (video) "cam_video" else "cam_photo"
             val root = rootInActiveWindow
             val activePkg = (root?.packageName?.toString()?.takeIf { it != "com.android.systemui" } ?: currentPkg)
             val inCamera = activePkg.contains("camera", ignoreCase = true)
-            val wasInVideoMode = isCameraInVideoMode(root) || lastCamMode == "video"
 
             if (root != null && inCamera) {
                 if (findDeleteButton(root) != null) {
+                    lastAction = "$tag:from_viewer"
                     openCamera(videoMode = video, forceIntent = true)
                     return@post
                 }
 
                 val matched = findCameraModeNode(root, video)
-                if (matched != null && clickNodeOrTap(matched)) {
-                    lastCamMode = if (video) "video" else "photo"
+                if (matched != null) {
+                    val r = Rect()
+                    matched.getBoundsInScreen(r)
+                    val how = if (!video) {
+                        if (r.width() > 0 && r.height() > 0) {
+                            tapAt(r.exactCenterX(), r.exactCenterY(), 65)
+                            "tap(${r.centerX()},${r.centerY()})"
+                        } else null
+                    } else {
+                        tapCameraModeNode(matched)
+                    }
+
+                    if (how != null) {
+                        lastAction = "$tag:$how"
+                        if (video) {
+                            lastCamMode = "video"
+                        } else {
+                            mainHandler.postDelayed({
+                                val freshRoot = rootInActiveWindow
+                                if (isCameraInVideoMode(freshRoot)) {
+                                    relaunchCameraCold(video = false, tag = tag)
+                                } else {
+                                    lastCamMode = "photo"
+                                }
+                            }, 350)
+                        }
+                        return@post
+                    }
+                }
+
+                if (!video) {
+                    relaunchCameraCold(video = false, tag = tag)
                     return@post
                 }
             }
 
+            lastAction = "$tag:intent"
             openCamera(videoMode = video, forceIntent = true)
-
-            if (!video) {
-                mainHandler.postDelayed({
-                    val freshRoot = rootInActiveWindow
-                    val freshPkg = (freshRoot?.packageName?.toString()?.takeIf { it != "com.android.systemui" } ?: currentPkg)
-                    if (!freshPkg.contains("oplus.camera", ignoreCase = true)) return@postDelayed
-
-                    if (freshRoot != null) {
-                        val photoNode = findCameraModeNode(freshRoot, video = false)
-                        if (photoNode != null && clickNodeOrTap(photoNode)) {
-                            lastCamMode = "photo"
-                            return@postDelayed
-                        }
-                    }
-
-                    val stillVideo = isCameraInVideoMode(freshRoot)
-                    val inPhoto = isCameraInPhotoMode(freshRoot)
-                    if (stillVideo || (wasInVideoMode && !inPhoto)) {
-                        performCameraModeSwipeVideoToPhoto()
-                    }
-                    lastCamMode = "photo"
-                }, 350)
-            }
         }
     }
 
@@ -1046,8 +1151,11 @@ class RemoteAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun tapAt(x: Float, y: Float, durationMs: Long = 40) {
-        val path = Path().apply { moveTo(x, y) }
+    private fun tapAt(x: Float, y: Float, durationMs: Long = 65) {
+        val path = Path().apply {
+            moveTo(x, y)
+            lineTo(x + 1f, y)
+        }
         val gesture = GestureDescription.Builder()
             .addStroke(GestureDescription.StrokeDescription(path, 0, durationMs))
             .build()
