@@ -8,6 +8,25 @@ AppSideService(
       this.latestReqId = 0
       this._reqToken = 0
       this._activeOutFile = null
+      this._outFileTimer = null
+      this._slot = 0
+    },
+
+    cancelActiveOutFile() {
+      if (this._outFileTimer) {
+        clearTimeout(this._outFileTimer)
+        this._outFileTimer = null
+      }
+      if (this._activeOutFile && typeof this._activeOutFile.cancel === 'function') {
+        try {
+          this._activeOutFile.cancel()
+        } catch (e) {}
+      }
+      this._activeOutFile = null
+    },
+
+    onDestroy() {
+      this.cancelActiveOutFile()
     },
 
     getBaseUrl() {
@@ -86,7 +105,8 @@ AppSideService(
         }
         if (token !== this._reqToken) return { ok: false, stale: true }
         const srcPath = (dl && dl.filePath) || rawPath
-        const targetPath = `data://v_${reqId}.png`
+        this._slot = (this._slot + 1) % 2
+        const targetPath = `data://v_${this._slot}.png`
         let conv
         try {
           conv = await this.convert({
@@ -99,17 +119,19 @@ AppSideService(
         }
         if (token !== this._reqToken) return { ok: false, stale: true }
         const sendPath = (conv && conv.targetFilePath) || targetPath
-        if (this._activeOutFile && typeof this._activeOutFile.cancel === 'function') {
-          try {
-            this._activeOutFile.cancel()
-          } catch (e) {}
-        }
-        this._activeOutFile = this.sendFile(sendPath, {
+        this.cancelActiveOutFile()
+        const outFile = this.sendFile(sendPath, {
           reqId: String(reqId),
           type: String(meta.mediaType || 'photo'),
           offset: String(meta.offset || 0),
           mediaId: String(meta.id || '')
         })
+        this._activeOutFile = outFile
+        this._outFileTimer = setTimeout(() => {
+          if (this._activeOutFile === outFile) {
+            this.cancelActiveOutFile()
+          }
+        }, 18000)
         return {
           ok: true,
           reqId,

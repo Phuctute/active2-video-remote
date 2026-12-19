@@ -32,7 +32,7 @@ class MainActivity : Activity() {
         }
 
         val title = TextView(this).apply {
-            text = "VideoRemote Bridge v1.5"
+            text = "VideoRemote Bridge v1.11"
             textSize = 24f
             setTextColor(Color.parseColor("#38BDF8"))
             gravity = Gravity.CENTER

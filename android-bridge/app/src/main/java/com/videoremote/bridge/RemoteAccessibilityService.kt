@@ -80,6 +80,12 @@ class RemoteAccessibilityService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
+        // Explicitly zero passive event/flag subscriptions to eliminate idle IPC wakeups
+        serviceInfo = serviceInfo?.apply {
+            eventTypes = 0
+            flags = 0
+            notificationTimeout = 0
+        }
         isRunning = true
         startHttpServer()
     }
@@ -95,7 +101,18 @@ class RemoteAccessibilityService : AccessibilityService() {
         stopHold2x()
     }
 
+    override fun onUnbind(intent: Intent?): Boolean {
+        stopServiceWork()
+        return super.onUnbind(intent)
+    }
+
     override fun onDestroy() {
+        stopServiceWork()
+        ioPool.shutdownNow()
+        super.onDestroy()
+    }
+
+    private fun stopServiceWork() {
         running = false
         isRunning = false
         holding2x = false
@@ -106,8 +123,15 @@ class RemoteAccessibilityService : AccessibilityService() {
             serverSocket?.close()
         } catch (_: Exception) {}
         serverSocket = null
-        ioPool.shutdownNow()
-        super.onDestroy()
+    }
+
+    private fun resolveActivePkg(root: AccessibilityNodeInfo?): String {
+        val pkg = root?.packageName?.toString()
+        if (!pkg.isNullOrEmpty() && pkg != "com.android.systemui") {
+            currentPkg = pkg
+            return pkg
+        }
+        return currentPkg
     }
 
     private fun startHttpServer() {
@@ -555,7 +579,7 @@ class RemoteAccessibilityService : AccessibilityService() {
             if (delNode != null) {
                 alreadyInViewer = true
                 clickedDelete = clickNodeOrTap(delNode)
-            } else if (currentPkg.contains("camera", ignoreCase = true)) {
+            } else if (resolveActivePkg(root).contains("camera", ignoreCase = true)) {
                 openGalleryOnCurrentScreen()
             }
         }
@@ -786,7 +810,7 @@ class RemoteAccessibilityService : AccessibilityService() {
             }
             val dm = resources.displayMetrics
             val root = rootInActiveWindow
-            val activePkg = root?.packageName?.toString()?.takeIf { it != "com.android.systemui" } ?: currentPkg
+            val activePkg = resolveActivePkg(root)
             val pkg = activePkg.lowercase()
             val shortPkg = pkg.substringAfterLast('.').ifEmpty { "unknown" }
 
@@ -1080,7 +1104,7 @@ class RemoteAccessibilityService : AccessibilityService() {
         mainHandler.post {
             val tag = if (video) "cam_video" else "cam_photo"
             val root = rootInActiveWindow
-            val activePkg = (root?.packageName?.toString()?.takeIf { it != "com.android.systemui" } ?: currentPkg)
+            val activePkg = resolveActivePkg(root)
             val inCamera = activePkg.contains("camera", ignoreCase = true)
 
             if (root != null && inCamera) {
@@ -1129,7 +1153,7 @@ class RemoteAccessibilityService : AccessibilityService() {
         }
         if (matched != null && clickNodeOrTap(matched)) return true
 
-        if (currentPkg.contains("camera", ignoreCase = true)) {
+        if (resolveActivePkg(root).contains("camera", ignoreCase = true)) {
             tapAt(dm.widthPixels * 0.19f, dm.heightPixels * 0.835f, 45)
             return true
         }
